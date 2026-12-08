@@ -47,10 +47,21 @@ public final class SeedingRipStore implements AutoCloseable {
     }
 
     public synchronized void insert(UUID id, Path file, FileMetadata metadata) {
+        write(id, file, metadata, "");
+    }
+
+    public synchronized void save(UUID id, Path file, FileMetadata metadata) {
+        write(id, file, metadata, """
+                ON CONFLICT (id) DO UPDATE SET file_path = excluded.file_path, file_name = excluded.file_name,
+                    file_size = excluded.file_size, chunk_size = excluded.chunk_size, chunk_hashes = excluded.chunk_hashes
+                """);
+    }
+
+    private void write(UUID id, Path file, FileMetadata metadata, String onConflict) {
         String sql = """
                 INSERT INTO rips (id, file_path, file_name, file_size, chunk_size, chunk_hashes)
                 VALUES (?, ?, ?, ?, ?, ?)
-                """;
+                """ + onConflict;
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, id.toString());
             statement.setString(2, file.toAbsolutePath().toString());

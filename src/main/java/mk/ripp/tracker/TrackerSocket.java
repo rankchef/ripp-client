@@ -13,13 +13,14 @@ import mk.ripp.tracker.model.OutgoingOffer;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
+import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Consumer;
 
-public class TrackerSocket implements WebSocket.Listener {
+public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
     private final ObjectMapper json = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     private final StringBuilder incoming = new StringBuilder();
@@ -30,8 +31,10 @@ public class TrackerSocket implements WebSocket.Listener {
     private volatile Consumer<IncomingAnswer> answers;
 
     public TrackerSocket(URI baseUri) {
-        String scheme = "https".equals(baseUri.getScheme()) ? "wss" : "ws";
-        this.wsUri = URI.create(scheme + "://" + baseUri.getRawAuthority() + "/ws");
+        String scheme = "https".equalsIgnoreCase(baseUri.getScheme()) ? "wss" : "ws";
+        String path = baseUri.getRawPath();
+        this.wsUri = URI.create(scheme + "://" + baseUri.getRawAuthority() + path
+                + (path.endsWith("/") ? "" : "/") + "ws");
     }
 
     public void onOffer(Consumer<IncomingOffer> offers) {
@@ -44,10 +47,12 @@ public class TrackerSocket implements WebSocket.Listener {
 
     public void connect() throws InterruptedException, ExecutionException {
         http.newWebSocketBuilder()
+                .connectTimeout(Duration.ofSeconds(10))
                 .buildAsync(wsUri, this)
                 .get();
     }
 
+    @Override
     public void close() {
         offers = ignored -> {};
         answers = ignored -> {};
@@ -56,6 +61,7 @@ public class TrackerSocket implements WebSocket.Listener {
         if (webSocket != null) {
             webSocket.abort();
         }
+        http.shutdownNow();
     }
 
     public void announce(List<UUID> rips) {

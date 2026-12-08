@@ -10,32 +10,40 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
-public class TrackerClient {
-    private final HttpClient http = HttpClient.newHttpClient();
+public class TrackerClient implements AutoCloseable {
+    private static final Duration TIMEOUT = Duration.ofSeconds(10);
+    private final HttpClient http = HttpClient.newBuilder().connectTimeout(TIMEOUT).build();
     private final ObjectMapper json = new ObjectMapper();
     private final URI baseUri;
     private final URI createUri;
 
     public TrackerClient(URI baseUri) {
         this.baseUri = baseUri;
-        this.createUri = baseUri.resolve("/rips/create");
+        this.createUri = endpoint("rips/create");
     }
 
     public FileMetadata metadata(UUID id) throws IOException, InterruptedException {
-        HttpResponse<byte[]> response = get("/rips/" + id);
+        HttpResponse<byte[]> response = get("rips/" + id);
         if (response.statusCode() != 200) {
             throw new IOException("Rip metadata failed: " + response.statusCode() + " " + body(response));
         }
         CreatedRip rip = json.readValue(response.body(), CreatedRip.class);
+        if (!id.equals(rip.id())) {
+            throw new IOException("Tracker returned metadata for a different rip");
+        }
         List<FileChunkHash> hashes = rip.chunkHashes().stream().map(FileChunkHash::new).toList();
         return new FileMetadata(rip.fileName(), rip.fileSize(), rip.chunkSize(), hashes);
     }
 
     public List<UUID> seeders(UUID id) throws IOException, InterruptedException {
-        HttpResponse<byte[]> response = get("/rips/" + id + "/seeders");
+        HttpResponse<byte[]> response = get("rips/" + id + "/seeders");
         if (response.statusCode() != 200) {
             throw new IOException("Seeders failed: " + response.statusCode() + " " + body(response));
         }
@@ -43,8 +51,29 @@ public class TrackerClient {
     }
 
     private HttpResponse<byte[]> get(String path) throws IOException, InterruptedException {
-        HttpRequest request = HttpRequest.newBuilder(baseUri.resolve(path)).GET().build();
-        return http.send(request, HttpResponse.BodyHandlers.ofByteArray());
+        HttpRequest request = HttpRequest.newBuilder(endpoint(path)).timeout(TIMEOUT).GET().build();
+        var pending = http.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
+        try {
+            return pending.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            pending.cancel(true);
+            throw new IOException("Tracker request timed out", e);
+        } catch (ExecutionException e) {
+            throw new IOException("Tracker request failed", e.getCause());
+        } catch (InterruptedException e) {
+            pending.cancel(true);
+            throw e;
+        }
+    }
+
+    private URI endpoint(String path) {
+        String base = baseUri.toASCIIString();
+        return URI.create(base + (base.endsWith("/") ? "" : "/") + path);
+    }
+
+    @Override
+    public void close() {
+        http.close();
     }
 
     private static String body(HttpResponse<byte[]> response) {
@@ -63,7 +92,7 @@ public class TrackerClient {
                 .POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body)))
                 .build();
         HttpResponse<byte[]> response = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
-        if (response.statusCode() != 201) {
+        if (response.statusCode() != 201 && response.statusCode() != 200) {
             String message = new String(response.body(), StandardCharsets.UTF_8);
             throw new IOException("Create rip failed: " + response.statusCode() + " " + message);
         }

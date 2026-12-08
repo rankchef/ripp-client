@@ -21,6 +21,9 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.CancellationException;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntConsumer;
 
 public final class Downloader {
     private static final long REQUEST_TIMEOUT_SECONDS = 30;
@@ -51,12 +54,21 @@ public final class Downloader {
         FileMetadata metadata = tracker.metadata(ripId);
         Path file = directory.resolve(metadata.getFileName());
         DownloadingRipStore.Download download = downloads.start(ripId, file, metadata);
+        transfer(download, ignored -> {}, () -> false);
+        finish(fresh(ripId));
+    }
+
+    public void transfer(DownloadingRipStore.Download download, IntConsumer progress,
+                         BooleanSupplier cancelled) throws Exception {
+        UUID ripId = download.id();
+        checkCancelled(cancelled);
+        progress.accept(download.completed().cardinality());
         if (download.done()) {
-            finish(download);
             return;
         }
 
         List<UUID> seeders = tracker.seeders(ripId);
+        checkCancelled(cancelled);
         if (seeders.isEmpty()) {
             throw new IllegalStateException("No seeders for rip " + ripId);
         }
@@ -64,51 +76,58 @@ public final class Downloader {
         int index = 0;
         int failures = 0;
         while (!fresh(ripId).done()) {
+            checkCancelled(cancelled);
             UUID seederId = seeders.get(index % seeders.size());
+            boolean advanced;
             try {
                 PeerChannel peer = peers.connect(seederId, ripId).join();
-                boolean progress;
                 try {
-                    progress = pull(peer, ripId);
+                    advanced = pull(peer, ripId, progress, cancelled);
                 } finally {
                     peer.close();
                 }
-                if (fresh(ripId).done()) {
-                    break;
-                }
-                if (!progress) {
-                    failures++;
-                    if (failures >= seeders.size()) {
-                        throw new IllegalStateException("All seeders failed for rip " + ripId);
-                    }
-                } else {
-                    failures = 0;
-                }
-                index++;
+            } catch (CancellationException | InterruptedException e) {
+                throw e;
             } catch (Exception e) {
+                checkCancelled(cancelled);
                 index++;
                 failures++;
                 if (failures >= seeders.size()) {
                     throw new IllegalStateException("All seeders failed for rip " + ripId, e);
                 }
+                continue;
             }
+            failures = advanced ? 0 : failures + 1;
+            if (failures >= seeders.size()) {
+                throw new IllegalStateException("All seeders failed for rip " + ripId);
+            }
+            index++;
         }
-        finish(fresh(ripId));
     }
 
-    private boolean pull(PeerChannel peer, UUID ripId) throws Exception {
-        boolean progress = false;
-        for (int sequence : fresh(ripId).missing()) {
+    private boolean pull(PeerChannel peer, UUID ripId, IntConsumer progress, BooleanSupplier cancelled) throws Exception {
+        var download = fresh(ripId);
+        int completed = download.completed().cardinality();
+        boolean advanced = false;
+        for (int sequence : download.missing()) {
+            checkCancelled(cancelled);
             RipDataResponse response = request(peer, new RipDataRequest(ripId, sequence));
             if (response.status() != RipDataStatus.OK || !response.ripId().equals(ripId) || response.sequence() != sequence) {
-                return progress;
+                return advanced;
             }
             if (!writer.write(response)) {
-                return progress;
+                return advanced;
             }
-            progress = true;
+            advanced = true;
+            progress.accept(++completed);
         }
         return true;
+    }
+
+    private static void checkCancelled(BooleanSupplier cancelled) {
+        if (cancelled.getAsBoolean()) {
+            throw new CancellationException("Download interrupted.");
+        }
     }
 
     private RipDataResponse request(PeerChannel peer, RipDataRequest request) throws Exception {
@@ -122,7 +141,7 @@ public final class Downloader {
 
             @Override
             public void onStateChange() {
-                if (channel.getState() == RTCDataChannelState.CLOSED && !reply.isDone()) {
+                if (!reply.isDone() && channel.getState() == RTCDataChannelState.CLOSED) {
                     reply.completeExceptionally(new IllegalStateException("Channel closed"));
                 }
             }
@@ -139,8 +158,12 @@ public final class Downloader {
                 }
             }
         });
-        channel.send(new RTCDataChannelBuffer(RipDataCodec.encodeRequest(request), true));
-        return reply.orTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS).join();
+        try {
+            channel.send(new RTCDataChannelBuffer(RipDataCodec.encodeRequest(request), true));
+            return reply.orTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS).join();
+        } finally {
+            channel.unregisterObserver();
+        }
     }
 
     private void finish(DownloadingRipStore.Download download) {

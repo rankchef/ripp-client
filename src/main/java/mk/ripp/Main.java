@@ -1,8 +1,9 @@
 package mk.ripp;
 
 import mk.ripp.file.FileSplitter;
+import mk.ripp.handoff.HandoffWindow;
 import mk.ripp.peer.Rtc;
-import mk.ripp.peer.downloader.Downloader;
+import mk.ripp.peer.downloader.DownloadSession;
 import mk.ripp.peer.seeder.PeerAcceptor;
 import mk.ripp.peer.seeder.RipDataSource;
 import mk.ripp.peer.seeder.Seeder;
@@ -21,9 +22,22 @@ import java.util.Scanner;
 import java.util.UUID;
 
 public class Main {
-    private static final URI TRACKER = URI.create("http://34.118.24.236:7070/");
+    private static final URI TRACKER = URI.create(
+            System.getenv().getOrDefault("RIPP_TRACKER_BASE_URL", "http://34.118.24.236:7070/"));
 
     public static void main(String[] args) throws Exception {
+        if (args.length == 2 && args[0].equals("--inspect-download")) {
+            HandoffWindow.inspect(args[1]);
+            return;
+        }
+        if (args.length > 0 && args[0].regionMatches(true, 0, "ripp:", 0, 5)) {
+            HandoffWindow.open(args);
+            return;
+        }
+        if (Boolean.getBoolean("ripp.desktop")) {
+            HandoffWindow.openCatalogue();
+            return;
+        }
         Path desktop = Path.of(System.getProperty("user.home"), "Desktop");
         Rtc rtc = new Rtc();
         Scanner in = new Scanner(System.in);
@@ -70,7 +84,7 @@ public class Main {
         SeedingRipStore seeding = new SeedingRipStore(Path.of("data", "seeder.db"));
         TrackerClient client = new TrackerClient(TRACKER);
         UUID ripId = new RipCreator(new FileSplitter(), client, seeding).create(file);
-        System.out.println("Created rip " + ripId);
+        System.out.println("Rip ID " + ripId);
 
         TrackerSocket socket = new TrackerSocket(TRACKER);
         Seeder seeder = new Seeder(new RipDataSource(seeding, new FileSplitter()));
@@ -90,20 +104,15 @@ public class Main {
         System.out.print("rip id> ");
         UUID ripId = UUID.fromString(in.nextLine().trim());
 
-        SeedingRipStore seeding = new SeedingRipStore(Path.of("data", "downloader-seeding.db"));
-        DownloadingRipStore downloads = new DownloadingRipStore(Path.of("data", "downloads.db"));
-        TrackerClient client = new TrackerClient(TRACKER);
-        TrackerSocket socket = new TrackerSocket(TRACKER);
-        Downloader downloader = new Downloader(client, socket, rtc, downloads, seeding);
-        socket.connect();
-
-        System.out.println("Downloading " + ripId);
-        downloader.download(ripId, desktop);
-        System.out.println("Finished " + ripId + ". Press enter to stop.");
-        in.nextLine();
-        socket.close();
-        seeding.close();
-        downloads.close();
+        try (var seeding = new SeedingRipStore(Path.of("data", "downloader-seeding.db"));
+             var downloads = new DownloadingRipStore(Path.of("data", "downloads.db"));
+             var session = new DownloadSession(TRACKER, rtc, downloads, seeding)) {
+            var downloader = session.connect();
+            System.out.println("Downloading " + ripId);
+            downloader.download(ripId, desktop);
+            System.out.println("Finished " + ripId + ". Press enter to stop.");
+            in.nextLine();
+        }
     }
 
     private static List<Path> files(Path desktop) throws Exception {

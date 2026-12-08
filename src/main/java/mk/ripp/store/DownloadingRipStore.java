@@ -54,11 +54,18 @@ public final class DownloadingRipStore implements AutoCloseable {
         if (existing.isPresent()) {
             return existing.get();
         }
+        return restart(id, file, metadata);
+    }
+
+    public synchronized Download restart(UUID id, Path file, FileMetadata metadata) {
         int chunks = metadata.getTotalChunks();
         String sql = """
                 INSERT INTO downloads
                     (id, file_path, file_name, file_size, chunk_size, chunk_hashes, completed)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (id) DO UPDATE SET file_path = excluded.file_path, file_name = excluded.file_name,
+                    file_size = excluded.file_size, chunk_size = excluded.chunk_size,
+                    chunk_hashes = excluded.chunk_hashes, completed = excluded.completed
                 """;
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, id.toString());
@@ -124,13 +131,17 @@ public final class DownloadingRipStore implements AutoCloseable {
             return;
         }
         completed.set(sequence);
+        saveCompleted(id, completed, total);
+    }
+
+    public synchronized void saveCompleted(UUID id, BitSet completed, int total) {
         String sql = "UPDATE downloads SET completed = ? WHERE id = ?";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setBytes(1, toBytes(completed, total));
             statement.setString(2, id.toString());
             statement.executeUpdate();
         } catch (SQLException e) {
-            throw new IllegalStateException("Could not mark chunk " + sequence + " of " + id, e);
+            throw new IllegalStateException("Could not save completed chunks of " + id, e);
         }
     }
 

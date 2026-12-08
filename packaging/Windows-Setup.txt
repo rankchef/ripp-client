@@ -1,0 +1,17 @@
+RIPP for Windows x64
+
+Extract this ZIP, open PowerShell in the extracted RIPP-Windows-x64 folder,
+and run the installer with the catalogue URL supplied by your RIPP operator.
+
+    .\Install-RIPP.ps1 -CatalogueBaseUrl 'https://your-catalogue.example/'
+
+You can now choose Open in RIPP from a rip's catalogue page. RIPP.exe also
+opens your configured catalogue when you launch it directly. The bundled
+RIPP-CLI.exe provides the interactive seed and download commands.
+
+To upgrade, close RIPP and run the same command from the new package.
+To remove the client and URL protocol registration, close RIPP and run:
+
+    .\Install-RIPP.ps1 -Uninstall
+
+Your downloaded files and saved transfer state are kept.

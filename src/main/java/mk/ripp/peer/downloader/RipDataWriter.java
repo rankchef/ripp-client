@@ -11,6 +11,7 @@ import java.io.RandomAccessFile;
 import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.BitSet;
 
 public final class RipDataWriter {
     private final DownloadingRipStore downloads;
@@ -52,6 +53,34 @@ public final class RipDataWriter {
         return (int) Math.min(metadata.getChunkSize(), remaining);
     }
 
+    public static BitSet verifySaved(DownloadingRipStore.Download download) throws IOException {
+        FileMetadata metadata = download.metadata();
+        BitSet verified = (BitSet) download.completed().clone();
+        try (var file = new RandomAccessFile(download.file().toFile(), "r")) {
+            for (int sequence = verified.nextSetBit(0); sequence >= 0; sequence = verified.nextSetBit(sequence + 1)) {
+                long start = (long) sequence * metadata.getChunkSize();
+                int length = lengthOf(metadata, sequence);
+                if (file.length() - start < length) {
+                    verified.clear(sequence);
+                    continue;
+                }
+                file.seek(start);
+                MessageDigest digest = sha256();
+                byte[] buffer = new byte[Math.min(length, 8192)];
+                for (int remaining = length; remaining > 0;) {
+                    int count = Math.min(remaining, buffer.length);
+                    file.readFully(buffer, 0, count);
+                    digest.update(buffer, 0, count);
+                    remaining -= count;
+                }
+                if (!metadata.getChunkHashes().get(sequence).equals(new FileChunkHash(digest.digest()))) {
+                    verified.clear(sequence);
+                }
+            }
+        }
+        return verified;
+    }
+
     private static void writeAt(DownloadingRipStore.Download download, int sequence, byte[] data) {
         try {
             if (download.file().getParent() != null) {
@@ -67,8 +96,12 @@ public final class RipDataWriter {
     }
 
     private static FileChunkHash hash(byte[] data) {
+        return new FileChunkHash(sha256().digest(data));
+    }
+
+    private static MessageDigest sha256() {
         try {
-            return new FileChunkHash(MessageDigest.getInstance("SHA-256").digest(data));
+            return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 algorithm missing", e);
         }

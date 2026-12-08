@@ -29,9 +29,9 @@ public class RipCreator {
         check(metadata);
         UUID id = tracker.create(metadata);
         try {
-            rips.insert(id, file, metadata);
+            rips.save(id, file, metadata);
         } catch (RuntimeException e) {
-            throw new IllegalStateException("Rip " + id + " was created on the tracker but not saved locally", e);
+            throw new IllegalStateException("Could not save the tracker rip " + id + " locally", e);
         }
         return id;
     }
