@@ -1,5 +1,6 @@
 package mk.ripp;
 
+import mk.ripp.config.DemoEnvironment;
 import mk.ripp.file.FileSplitter;
 import mk.ripp.handoff.HandoffWindow;
 import mk.ripp.peer.Rtc;
@@ -22,9 +23,6 @@ import java.util.Scanner;
 import java.util.UUID;
 
 public class Main {
-    private static final URI TRACKER = URI.create(
-            System.getenv().getOrDefault("RIPP_TRACKER_BASE_URL", "http://34.118.24.236:7070/"));
-
     public static void main(String[] args) throws Exception {
         if (args.length == 2 && args[0].equals("--inspect-download")) {
             HandoffWindow.inspect(args[1]);
@@ -59,16 +57,22 @@ public class Main {
     }
 
     private static void run(String choice, Path desktop, Rtc rtc, Scanner in) throws Exception {
+        var env = DemoEnvironment.load("RIPP_CLIENT_SEED_DIR");
+        URI tracker = URI.create(env.getOrDefault("RIPP_TRACKER_BASE_URL", "http://34.118.24.236:7070/"));
         if (choice.equals("1") || choice.equalsIgnoreCase("seed")) {
-            seed(Path.of(System.getProperty("user.home"), "Downloads"), rtc, in);
+            String seedDirectory = env.get("RIPP_CLIENT_SEED_DIR");
+            Path downloads = seedDirectory == null || seedDirectory.isBlank()
+                    ? Path.of(System.getProperty("user.home"), "Downloads")
+                    : Path.of(seedDirectory);
+            seed(downloads, tracker, rtc, in);
         } else if (choice.equals("2") || choice.equalsIgnoreCase("download")) {
-            download(desktop, rtc, in);
+            download(desktop, tracker, rtc, in);
         } else {
             System.out.println("Choose 1 or 2");
         }
     }
 
-    private static void seed(Path downloads, Rtc rtc, Scanner in) throws Exception {
+    private static void seed(Path downloads, URI tracker, Rtc rtc, Scanner in) throws Exception {
         List<Path> files = files(downloads);
         if (files.isEmpty()) {
             System.out.println("No files in " + downloads);
@@ -82,11 +86,11 @@ public class Main {
         Path file = files.get(index);
 
         SeedingRipStore seeding = new SeedingRipStore(Path.of("data", "seeder.db"));
-        TrackerClient client = new TrackerClient(TRACKER);
+        TrackerClient client = new TrackerClient(tracker);
         UUID ripId = new RipCreator(new FileSplitter(), client, seeding).create(file);
         System.out.println("Rip ID " + ripId);
 
-        TrackerSocket socket = new TrackerSocket(TRACKER);
+        TrackerSocket socket = new TrackerSocket(tracker);
         Seeder seeder = new Seeder(new RipDataSource(seeding, new FileSplitter()));
         new PeerAcceptor(socket, rtc, peer -> {
             System.out.println("Peer " + peer.peerId() + " connected for " + peer.ripId());
@@ -100,13 +104,13 @@ public class Main {
         seeding.close();
     }
 
-    private static void download(Path desktop, Rtc rtc, Scanner in) throws Exception {
+    private static void download(Path desktop, URI tracker, Rtc rtc, Scanner in) throws Exception {
         System.out.print("rip id> ");
         UUID ripId = UUID.fromString(in.nextLine().trim());
 
         try (var seeding = new SeedingRipStore(Path.of("data", "downloader-seeding.db"));
              var downloads = new DownloadingRipStore(Path.of("data", "downloads.db"));
-             var session = new DownloadSession(TRACKER, rtc, downloads, seeding)) {
+             var session = new DownloadSession(tracker, rtc, downloads, seeding)) {
             var downloader = session.connect();
             System.out.println("Downloading " + ripId);
             downloader.download(ripId, desktop);

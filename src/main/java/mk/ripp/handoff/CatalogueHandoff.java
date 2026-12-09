@@ -1,6 +1,7 @@
 package mk.ripp.handoff;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import mk.ripp.config.DemoEnvironment;
 import mk.ripp.file.model.FileMetadata;
 import mk.ripp.tracker.TrackerClient;
 
@@ -76,6 +77,10 @@ final class CatalogueHandoff {
             } catch (URISyntaxException e) {
                 throw new IOException("Could not locate the RIPP installation settings.", e);
             }
+        }
+        if (configured == null) {
+            var env = DemoEnvironment.load();
+            configured = env.getOrDefault("RIPP_CATALOGUE_BASE_URL", env.get("RIPP_CATALOGUE_URL"));
         }
         return httpBase(configured, "Configure the catalogue address during installation or set RIPP_CATALOGUE_BASE_URL.");
     }
