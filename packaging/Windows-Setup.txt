@@ -5,8 +5,10 @@ and run the installer with the catalogue URL supplied by your RIPP operator.
 
     .\Install-RIPP.ps1 -CatalogueBaseUrl 'https://your-catalogue.example/'
 
-You can now choose Open in RIPP from a rip's catalogue page. RIPP.exe also
-opens your configured catalogue when you launch it directly. The bundled
+Choose Seed a rip in the catalogue, browse for a file and select Start seeding.
+Copy link shares the catalogue page. Closing the window stops sharing.
+RIPP.exe opens the seeding window directly. Choose Open catalogue to search,
+then Open in RIPP on a rip's catalogue page to download it. The bundled
 RIPP-CLI.exe provides the interactive seed and download commands.
 
 To upgrade, close RIPP and run the same command from the new package.

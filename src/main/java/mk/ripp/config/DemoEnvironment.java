@@ -1,6 +1,7 @@
 package mk.ripp.config;
 
 import java.io.IOException;
+import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,6 +15,10 @@ public final class DemoEnvironment {
     private static final Pattern NAME = Pattern.compile("RIPP_[A-Z0-9_]+");
 
     private DemoEnvironment() {}
+
+    public static URI tracker(Map<String, String> env) {
+        return URI.create(env.getOrDefault("RIPP_TRACKER_BASE_URL", "http://34.118.24.236:7070/"));
+    }
 
     public static Map<String, String> load(String... relativePathKeys) {
         Map<String, String> values = new HashMap<>(System.getenv());

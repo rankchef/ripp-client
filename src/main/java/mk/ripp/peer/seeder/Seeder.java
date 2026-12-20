@@ -10,15 +10,32 @@ import mk.ripp.peer.model.RipDataRequest;
 import mk.ripp.peer.model.RipDataResponse;
 
 import java.nio.ByteBuffer;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.function.IntConsumer;
 
-public final class Seeder {
+public final class Seeder implements AutoCloseable {
     private final RipDataSource data;
+    private final Set<PeerChannel> peers = new HashSet<>();
+    private final IntConsumer count;
+    private boolean closed;
 
     public Seeder(RipDataSource data) {
-        this.data = data;
+        this(data, ignored -> {});
     }
 
-    public void serve(PeerChannel peer) {
+    public Seeder(RipDataSource data, IntConsumer count) {
+        this.data = data;
+        this.count = count;
+    }
+
+    public synchronized void serve(PeerChannel peer) {
+        if (closed) {
+            peer.close();
+            return;
+        }
+        peers.add(peer);
+        count.accept(peers.size());
         RTCDataChannel channel = peer.channel();
         channel.registerObserver(new RTCDataChannelObserver() {
             @Override
@@ -28,7 +45,7 @@ public final class Seeder {
             @Override
             public void onStateChange() {
                 if (channel.getState() == RTCDataChannelState.CLOSED) {
-                    peer.close();
+                    disconnect(peer);
                 }
             }
 
@@ -45,5 +62,24 @@ public final class Seeder {
                 }
             }
         });
+    }
+
+    private void disconnect(PeerChannel peer) {
+        synchronized (this) {
+            if (!peers.remove(peer)) return;
+            count.accept(peers.size());
+        }
+        peer.close();
+    }
+
+    @Override
+    public void close() {
+        Set<PeerChannel> active;
+        synchronized (this) {
+            closed = true;
+            active = Set.copyOf(peers);
+            peers.clear();
+        }
+        active.forEach(PeerChannel::close);
     }
 }

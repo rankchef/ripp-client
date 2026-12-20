@@ -29,6 +29,7 @@ public class FileSplitter {
             byte[] buffer = new byte[chunkSize];
             int read;
             while ((read = file.read(buffer)) > 0) {
+                if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException();
                 byte[] chunkData = read == buffer.length ? buffer : Arrays.copyOf(buffer, read);
                 hashes.add(digest(chunkData));
             }
@@ -55,7 +56,7 @@ public class FileSplitter {
         }
     }
 
-    private FileChunkHash digest(byte[] data) {
+    public static FileChunkHash digest(byte[] data) {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             return new FileChunkHash(md.digest(data));

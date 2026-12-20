@@ -13,6 +13,7 @@ import java.util.UUID;
 
 public class RipCreator {
     private static final int MAX_FILE_NAME_LENGTH = 255;
+    private static final int MAX_RIP_NAME_LENGTH = 120;
 
     private final FileSplitter files;
     private final TrackerClient tracker;
@@ -25,15 +26,33 @@ public class RipCreator {
     }
 
     public UUID create(Path file) throws IOException, InterruptedException {
-        FileMetadata metadata = files.createMetadata(file);
+        return create(file, files.createMetadata(file));
+    }
+
+    public UUID create(Path file, FileMetadata metadata) throws IOException, InterruptedException {
+        return create(file, metadata, null);
+    }
+
+    public UUID create(Path file, FileMetadata metadata, String ripName) throws IOException, InterruptedException {
         check(metadata);
-        UUID id = tracker.create(metadata);
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+        UUID id = tracker.create(metadata, ripName);
         try {
             rips.save(id, file, metadata);
         } catch (RuntimeException e) {
             throw new IllegalStateException("Could not save the tracker rip " + id + " locally", e);
         }
         return id;
+    }
+
+    public static String validateRipName(String value) {
+        if (value == null || value.isBlank()) return null;
+        String trimmed = value.strip();
+        if (trimmed.codePointCount(0, trimmed.length()) > MAX_RIP_NAME_LENGTH
+                || trimmed.codePoints().anyMatch(Character::isISOControl)) {
+            throw new IllegalArgumentException("Rip name must be a single line of up to 120 characters.");
+        }
+        return trimmed;
     }
 
     private static void check(FileMetadata metadata) {

@@ -1,7 +1,9 @@
 package mk.ripp;
 
 import mk.ripp.config.DemoEnvironment;
+import mk.ripp.file.DownloadFileName;
 import mk.ripp.file.FileSplitter;
+import mk.ripp.file.model.FileMetadata;
 import mk.ripp.handoff.HandoffWindow;
 import mk.ripp.peer.Rtc;
 import mk.ripp.peer.downloader.DownloadSession;
@@ -15,8 +17,11 @@ import mk.ripp.tracker.TrackerClient;
 import mk.ripp.tracker.TrackerSocket;
 
 import java.net.URI;
+import java.nio.channels.FileChannel;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Scanner;
@@ -32,15 +37,17 @@ public class Main {
             HandoffWindow.open(args);
             return;
         }
-        if (Boolean.getBoolean("ripp.desktop")) {
-            HandoffWindow.openCatalogue();
+        boolean cli = args.length > 0 && args[0].equals("--cli");
+        if (!cli && !Boolean.getBoolean("ripp.cli") &&
+                (args.length == 0 || args[0].equalsIgnoreCase("seed") || Boolean.getBoolean("ripp.desktop"))) {
+            HandoffWindow.openSeeder();
             return;
         }
         Path desktop = Path.of(System.getProperty("user.home"), "Desktop");
-        Rtc rtc = new Rtc();
         Scanner in = new Scanner(System.in);
-        if (args.length > 0) {
-            run(args[0], desktop, rtc, in);
+        int command = cli ? 1 : 0;
+        if (args.length > command) {
+            run(args[command], desktop, in);
             return;
         }
         while (true) {
@@ -52,27 +59,27 @@ public class Main {
             if (choice.equals("3") || choice.equalsIgnoreCase("quit")) {
                 return;
             }
-            run(choice, desktop, rtc, in);
+            run(choice, desktop, in);
         }
     }
 
-    private static void run(String choice, Path desktop, Rtc rtc, Scanner in) throws Exception {
+    private static void run(String choice, Path desktop, Scanner in) throws Exception {
         var env = DemoEnvironment.load("RIPP_CLIENT_SEED_DIR");
-        URI tracker = URI.create(env.getOrDefault("RIPP_TRACKER_BASE_URL", "http://34.118.24.236:7070/"));
+        URI tracker = DemoEnvironment.tracker(env);
         if (choice.equals("1") || choice.equalsIgnoreCase("seed")) {
             String seedDirectory = env.get("RIPP_CLIENT_SEED_DIR");
             Path downloads = seedDirectory == null || seedDirectory.isBlank()
                     ? Path.of(System.getProperty("user.home"), "Downloads")
                     : Path.of(seedDirectory);
-            seed(downloads, tracker, rtc, in);
+            seed(downloads, tracker, in);
         } else if (choice.equals("2") || choice.equalsIgnoreCase("download")) {
-            download(desktop, tracker, rtc, in);
+            download(desktop, tracker, in);
         } else {
             System.out.println("Choose 1 or 2");
         }
     }
 
-    private static void seed(Path downloads, URI tracker, Rtc rtc, Scanner in) throws Exception {
+    private static void seed(Path downloads, URI tracker, Scanner in) throws Exception {
         List<Path> files = files(downloads);
         if (files.isEmpty()) {
             System.out.println("No files in " + downloads);
@@ -84,39 +91,90 @@ public class Main {
         System.out.print("file number> ");
         int index = Integer.parseInt(in.nextLine().trim());
         Path file = files.get(index);
+        String ripName;
+        while (true) {
+            System.out.print("Rip name (optional)> ");
+            if (!in.hasNextLine()) return;
+            try {
+                ripName = RipCreator.validateRipName(in.nextLine());
+                break;
+            } catch (IllegalArgumentException e) {
+                System.out.println(e.getMessage());
+            }
+        }
 
-        SeedingRipStore seeding = new SeedingRipStore(Path.of("data", "seeder.db"));
-        TrackerClient client = new TrackerClient(tracker);
-        UUID ripId = new RipCreator(new FileSplitter(), client, seeding).create(file);
+        var splitter = new FileSplitter();
+        var metadata = splitter.createMetadata(file);
+        UUID ripId;
+        try (var seeding = new SeedingRipStore(Path.of("data", "seeder.db"));
+             var client = new TrackerClient(tracker)) {
+            ripId = new RipCreator(splitter, client, seeding).create(file, metadata, ripName);
+        }
         System.out.println("Rip ID " + ripId);
-
-        TrackerSocket socket = new TrackerSocket(tracker);
-        Seeder seeder = new Seeder(new RipDataSource(seeding, new FileSplitter()));
-        new PeerAcceptor(socket, rtc, peer -> {
-            System.out.println("Peer " + peer.peerId() + " connected for " + peer.ripId());
-            seeder.serve(peer);
-        });
-        socket.connect();
-        socket.announce(seeding.ids());
-        System.out.println("Seeding " + file.getFileName() + ". Press enter to stop.");
-        in.nextLine();
-        socket.close();
-        seeding.close();
+        serve(tracker, ripId, file, metadata, in);
     }
 
-    private static void download(Path desktop, URI tracker, Rtc rtc, Scanner in) throws Exception {
+    private static void serve(URI tracker, UUID ripId, Path file, FileMetadata metadata, Scanner in) throws Exception {
+        var source = new SeedingRipStore.SeededRip(ripId, file, metadata.getChunkSize());
+        try (var rtc = new Rtc();
+             var seeder = new Seeder(new RipDataSource(source, metadata));
+             var socket = new TrackerSocket(tracker)) {
+            new PeerAcceptor(socket, rtc, peer -> {
+                System.out.println("Peer " + peer.peerId() + " connected for " + peer.ripId());
+                seeder.serve(peer);
+            });
+            socket.connect();
+            socket.announce(List.of(ripId));
+            System.out.println("Seeding " + file.getFileName() + ". Press enter to stop.");
+            in.nextLine();
+        }
+    }
+
+    private static void download(Path desktop, URI tracker, Scanner in) throws Exception {
         System.out.print("rip id> ");
         UUID ripId = UUID.fromString(in.nextLine().trim());
 
-        try (var seeding = new SeedingRipStore(Path.of("data", "downloader-seeding.db"));
+        DownloadingRipStore.Download completed;
+        try (var rtc = new Rtc();
+             var seeding = new SeedingRipStore(Path.of("data", "downloader-seeding.db"));
              var downloads = new DownloadingRipStore(Path.of("data", "downloads.db"));
+             var lockChannel = FileChannel.open(Path.of("data", ripId + ".lock"),
+                     StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             var lock = lockChannel.tryLock();
+             var client = new TrackerClient(tracker);
              var session = new DownloadSession(tracker, rtc, downloads, seeding)) {
+            if (lock == null) {
+                System.out.println("This rip already has an active download.");
+                return;
+            }
+            var metadata = client.metadata(ripId);
             var downloader = session.connect();
-            System.out.println("Downloading " + ripId);
-            downloader.download(ripId, desktop);
-            System.out.println("Finished " + ripId + ". Press enter to stop.");
-            in.nextLine();
+            var partial = downloads.find(ripId).orElse(null);
+            if (partial != null) {
+                System.out.println("Resuming " + partial.file());
+                completed = downloader.download(ripId, desktop, metadata.getFileName(), metadata);
+            } else {
+                while (true) {
+                    System.out.print("Save as [" + metadata.getFileName() + "]> ");
+                    if (!in.hasNextLine()) return;
+                    String input = in.nextLine();
+                    String fileName = input.isEmpty() ? metadata.getFileName() : input;
+                    if (!DownloadFileName.isValid(fileName)) {
+                        System.out.println("Enter a valid filename without a folder path.");
+                        continue;
+                    }
+                    try {
+                        completed = downloader.download(ripId, desktop, fileName, metadata);
+                        break;
+                    } catch (FileAlreadyExistsException e) {
+                        System.out.println("A file already exists at " + e.getFile() + ". Choose another filename.");
+                    }
+                }
+            }
         }
+        System.out.println("Finished " + ripId);
+        System.out.println("Saved to " + completed.file());
+        serve(tracker, ripId, completed.file(), completed.metadata(), in);
     }
 
     private static List<Path> files(Path desktop) throws Exception {

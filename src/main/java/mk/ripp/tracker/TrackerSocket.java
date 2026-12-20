@@ -16,6 +16,7 @@ import java.net.http.WebSocket;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Consumer;
@@ -24,11 +25,27 @@ public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
     private final ObjectMapper json = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     private final StringBuilder incoming = new StringBuilder();
-    private final HttpClient http = HttpClient.newHttpClient();
+    private final HttpClient http = HttpClient.newBuilder().proxy(HttpClient.Builder.NO_PROXY).build();
     private final URI wsUri;
     private volatile WebSocket socket;
     private volatile Consumer<IncomingOffer> offers;
     private volatile Consumer<IncomingAnswer> answers;
+    private final CompletableFuture<Void> disconnected = new CompletableFuture<>();
+
+    public CompletableFuture<Void> disconnected() {
+        return disconnected.copy();
+    }
+
+    @Override
+    public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
+        disconnected.complete(null);
+        return null;
+    }
+
+    @Override
+    public void onError(WebSocket webSocket, Throwable error) {
+        disconnected.complete(null);
+    }
 
     public TrackerSocket(URI baseUri) {
         String scheme = "https".equalsIgnoreCase(baseUri.getScheme()) ? "wss" : "ws";

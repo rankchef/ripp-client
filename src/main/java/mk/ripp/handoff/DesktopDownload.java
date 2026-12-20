@@ -1,16 +1,12 @@
 package mk.ripp.handoff;
 
-import mk.ripp.file.FileSplitter;
+import mk.ripp.file.DownloadFileName;
 import mk.ripp.file.model.FileMetadata;
 import mk.ripp.peer.Rtc;
 import mk.ripp.peer.downloader.DownloadSession;
 import mk.ripp.peer.downloader.RipDataWriter;
-import mk.ripp.peer.seeder.PeerAcceptor;
-import mk.ripp.peer.seeder.RipDataSource;
-import mk.ripp.peer.seeder.Seeder;
 import mk.ripp.store.DownloadingRipStore;
 import mk.ripp.store.SeedingRipStore;
-import mk.ripp.tracker.TrackerSocket;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
@@ -41,7 +37,11 @@ final class DesktopDownload {
         this.resolved = resolved;
         validateMetadata(resolved.metadata());
         stateRoot = CatalogueHandoff.stateRoot();
-        trackerState = stateRoot.resolve("trackers").resolve(hashKey(link.trackerId()));
+        trackerState = trackerState(link.trackerId());
+    }
+
+    static Path trackerState(String id) {
+        return CatalogueHandoff.stateRoot().resolve("trackers").resolve(hashKey(id));
     }
 
     String fileName() {
@@ -56,19 +56,23 @@ final class DesktopDownload {
         return resolved.metadata().getTotalChunks();
     }
 
-    Path savedPartial() {
+    Partial savedPartial() {
         Path database = trackerState.resolve("downloads.db");
         if (!Files.exists(database)) {
             return null;
         }
         try (var downloads = new DownloadingRipStore(database)) {
-            return downloads.find(link.ripId()).map(DownloadingRipStore.Download::file).orElse(null);
+            return downloads.find(link.ripId()).map(Partial::from).orElse(null);
         }
     }
 
-    Path transfer(Path folder, Path confirmedPartial, IntConsumer progress, BooleanSupplier cancelled) throws Exception {
+    Path transfer(Path folder, String fileName, Partial confirmedPartial, IntConsumer progress,
+                  BooleanSupplier cancelled) throws Exception {
         checkCancelled(cancelled);
-        Path destination = folder.toRealPath().resolve(fileName());
+        if (!DownloadFileName.isValid(fileName)) {
+            throw new IOException("Enter a valid filename without a folder path.");
+        }
+        Path destination = folder.toRealPath().resolve(fileName);
         String outputKey = destination.toString();
         if (System.getProperty("os.name").startsWith("Windows")) {
             outputKey = outputKey.toLowerCase(Locale.ROOT);
@@ -84,10 +88,10 @@ final class DesktopDownload {
                 throw new IOException("Choose a writable destination folder.");
             }
             var stored = downloads.find(link.ripId()).orElse(null);
-            if (!Objects.equals(confirmedPartial, stored == null ? null : stored.file())) {
+            if (!Objects.equals(confirmedPartial, stored == null ? null : Partial.from(stored))) {
                 throw new IOException("Saved progress changed. Review the destination and try again.");
             }
-            var download = prepare(downloads, destination.getParent(), stored);
+            var download = prepare(downloads, destination.getParent(), fileName, stored);
             progress.accept(download.completed().cardinality());
             checkCancelled(cancelled);
             if (!download.done()) {
@@ -117,16 +121,9 @@ final class DesktopDownload {
         }
     }
 
-    void seed(Runnable waitUntilClosed) throws Exception {
-        try (var seeding = new SeedingRipStore(trackerState.resolve("seeding.db"));
-             var rtc = new Rtc();
-             var socket = new TrackerSocket(resolved.tracker())) {
-            Seeder seeder = new Seeder(new RipDataSource(seeding, new FileSplitter()));
-            new PeerAcceptor(socket, rtc, seeder::serve);
-            socket.connect();
-            socket.announce(seeding.ids());
-            waitUntilClosed.run();
-        }
+    DesktopSeed seed(Path path) {
+        return new DesktopSeed(new CatalogueHandoff.Target(link.trackerId(), resolved.tracker()),
+                link.ripId(), path, resolved.metadata());
     }
 
     private void downloadRemaining(DownloadingRipStore downloads, SeedingRipStore seeding,
@@ -138,7 +135,7 @@ final class DesktopDownload {
         }
     }
 
-    private DownloadingRipStore.Download prepare(DownloadingRipStore downloads, Path folder,
+    private DownloadingRipStore.Download prepare(DownloadingRipStore downloads, Path folder, String fileName,
                                                   DownloadingRipStore.Download stored) throws IOException {
         var metadata = resolved.metadata();
         if (stored != null && folder.equals(stored.file().getParent())
@@ -148,11 +145,16 @@ final class DesktopDownload {
                 && stored.metadata().getChunkHashes().equals(metadata.getChunkHashes())) {
             var verified = RipDataWriter.verifySaved(stored);
             downloads.saveCompleted(link.ripId(), verified, metadata.getTotalChunks());
+            if (!fileName.equals(stored.metadata().getFileName())) {
+                downloads.saveFileName(link.ripId(), fileName);
+            }
             return downloads.find(link.ripId()).orElseThrow();
         }
         Path partial = Files.createTempFile(folder, ".ripp-", ".part");
         try {
-            return downloads.restart(link.ripId(), partial, metadata);
+            var localMetadata = new FileMetadata(fileName, metadata.getFileSize(), metadata.getChunkSize(),
+                    metadata.getChunkHashes());
+            return downloads.restart(link.ripId(), partial, localMetadata);
         } catch (RuntimeException e) {
             Files.deleteIfExists(partial);
             throw e;
@@ -186,15 +188,11 @@ final class DesktopDownload {
     }
 
     private static IOException occupied(Path destination) {
-        return new IOException("A file already exists at " + destination + ". Choose another folder.");
+        return new IOException("A file already exists at " + destination + ". Choose another filename or folder.");
     }
 
     private static void validateMetadata(FileMetadata metadata) throws IOException {
-        String name = metadata.getFileName();
-        if (name == null || name.isBlank() || name.length() > 255 || name.endsWith(".") || name.endsWith(" ")
-                || name.chars().anyMatch(c -> c < 32 || "<>:\"/\\|?*".indexOf(c) >= 0)
-                || name.split("\\.", 2)[0].stripTrailing().toUpperCase(Locale.ROOT)
-                        .matches("CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]")) {
+        if (!DownloadFileName.isValid(metadata.getFileName())) {
             throw new IOException("The tracker returned a filename that cannot be saved on Windows.");
         }
         long size = metadata.getFileSize();
@@ -202,6 +200,12 @@ final class DesktopDownload {
         if (size < 0 || chunkSize <= 0 || (size == 0 ? 0 : 1 + (size - 1) / chunkSize) != metadata.getTotalChunks()
                 || metadata.getChunkHashes().stream().anyMatch(hash -> hash.getBytes().length != SeedingRipStore.HASH_LENGTH)) {
             throw new IOException("The tracker returned invalid file metadata.");
+        }
+    }
+
+    record Partial(Path file, String fileName) {
+        static Partial from(DownloadingRipStore.Download download) {
+            return new Partial(download.file(), download.metadata().getFileName());
         }
     }
 }

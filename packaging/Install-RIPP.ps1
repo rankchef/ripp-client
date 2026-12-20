@@ -75,7 +75,7 @@ $catalogueFile = Join-Path $newImage 'app/catalogue-url.txt'
 
 $protocol = $registry.CreateSubKey($protocolPath)
 try {
-    $protocol.SetValue('', 'URL:RIPP Download Protocol')
+    $protocol.SetValue('', 'URL:RIPP Protocol')
     $protocol.SetValue('URL Protocol', '')
     $protocol.SetValue('RIPP.InstallOwner', $owner)
     $command = $protocol.CreateSubKey('shell\open\command')

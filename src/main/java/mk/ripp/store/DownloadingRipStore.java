@@ -145,6 +145,16 @@ public final class DownloadingRipStore implements AutoCloseable {
         }
     }
 
+    public synchronized void saveFileName(UUID id, String fileName) {
+        try (var statement = connection.prepareStatement("UPDATE downloads SET file_name = ? WHERE id = ?")) {
+            statement.setString(1, fileName);
+            statement.setString(2, id.toString());
+            statement.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Could not save the filename for download " + id, e);
+        }
+    }
+
     public synchronized void remove(UUID id) {
         try (PreparedStatement statement = connection.prepareStatement("DELETE FROM downloads WHERE id = ?")) {
             statement.setString(1, id.toString());

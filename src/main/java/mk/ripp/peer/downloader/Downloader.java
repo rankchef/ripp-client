@@ -4,6 +4,7 @@ import dev.onvoid.webrtc.RTCDataChannel;
 import dev.onvoid.webrtc.RTCDataChannelBuffer;
 import dev.onvoid.webrtc.RTCDataChannelObserver;
 import dev.onvoid.webrtc.RTCDataChannelState;
+import mk.ripp.file.DownloadFileName;
 import mk.ripp.file.model.FileMetadata;
 import mk.ripp.peer.PeerChannel;
 import mk.ripp.peer.RipDataCodec;
@@ -16,6 +17,8 @@ import mk.ripp.store.SeedingRipStore;
 import mk.ripp.tracker.TrackerClient;
 import mk.ripp.tracker.TrackerSocket;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
@@ -29,7 +32,6 @@ public final class Downloader {
     private static final long REQUEST_TIMEOUT_SECONDS = 30;
 
     private final TrackerClient tracker;
-    private final TrackerSocket socket;
     private final PeerConnector peers;
     private final DownloadingRipStore downloads;
     private final SeedingRipStore seeding;
@@ -43,19 +45,42 @@ public final class Downloader {
             SeedingRipStore seeding
     ) {
         this.tracker = tracker;
-        this.socket = socket;
         this.peers = new PeerConnector(socket, rtc);
         this.downloads = downloads;
         this.seeding = seeding;
         this.writer = new RipDataWriter(downloads);
     }
 
-    public void download(UUID ripId, Path directory) throws Exception {
+    public DownloadingRipStore.Download download(UUID ripId, Path directory) throws Exception {
         FileMetadata metadata = tracker.metadata(ripId);
-        Path file = directory.resolve(metadata.getFileName());
-        DownloadingRipStore.Download download = downloads.start(ripId, file, metadata);
+        return download(ripId, directory, metadata.getFileName(), metadata);
+    }
+
+    public DownloadingRipStore.Download download(UUID ripId, Path directory, String fileName, FileMetadata metadata)
+            throws Exception {
+        var download = downloads.find(ripId).orElse(null);
+        if (download == null) {
+            if (!DownloadFileName.isValid(fileName)) {
+                throw new IOException("Enter a valid filename without a folder path.");
+            }
+            Files.createDirectories(directory);
+            Path file = Files.createFile(directory.resolve(fileName));
+            try {
+                download = downloads.restart(ripId, file, metadata);
+            } catch (RuntimeException e) {
+                try {
+                    Files.deleteIfExists(file);
+                } catch (IOException cleanupFailure) {
+                    e.addSuppressed(cleanupFailure);
+                }
+                throw e;
+            }
+        }
         transfer(download, ignored -> {}, () -> false);
-        finish(fresh(ripId));
+        var completed = fresh(ripId);
+        seeding.save(ripId, completed.file(), completed.metadata());
+        downloads.remove(ripId);
+        return completed;
     }
 
     public void transfer(DownloadingRipStore.Download download, IntConsumer progress,
@@ -164,14 +189,6 @@ public final class Downloader {
         } finally {
             channel.unregisterObserver();
         }
-    }
-
-    private void finish(DownloadingRipStore.Download download) {
-        if (seeding.find(download.id()).isEmpty()) {
-            seeding.insert(download.id(), download.file(), download.metadata());
-        }
-        downloads.remove(download.id());
-        socket.announce(seeding.ids());
     }
 
     private DownloadingRipStore.Download fresh(UUID ripId) {

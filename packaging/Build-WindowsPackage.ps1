@@ -31,7 +31,7 @@ Copy-Item -LiteralPath (Join-Path $target $jarName) -Destination $inputDir.FullN
 Get-ChildItem -LiteralPath $dependencies -Filter '*.jar' -File |
     Copy-Item -Destination $inputDir.FullName
 $consoleLauncher = Join-Path $work 'console.properties'
-@('win-console=true', 'java-options=--enable-native-access=ALL-UNNAMED') |
+@('win-console=true', 'java-options=--enable-native-access=ALL-UNNAMED -Dripp.cli=true') |
     Set-Content -LiteralPath $consoleLauncher -Encoding ASCII
 
 & $jpackage.Source --type app-image --name RIPP --input $inputDir.FullName --dest $bundle.FullName `

@@ -1,5 +1,6 @@
 package mk.ripp.tracker;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import mk.ripp.file.model.FileChunkHash;
 import mk.ripp.file.model.FileMetadata;
@@ -19,7 +20,7 @@ import java.util.concurrent.TimeoutException;
 
 public class TrackerClient implements AutoCloseable {
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(TIMEOUT).build();
+    private final HttpClient http = HttpClient.newBuilder().proxy(HttpClient.Builder.NO_PROXY).connectTimeout(TIMEOUT).build();
     private final ObjectMapper json = new ObjectMapper();
     private final URI baseUri;
     private final URI createUri;
@@ -80,14 +81,16 @@ public class TrackerClient implements AutoCloseable {
         return new String(response.body(), StandardCharsets.UTF_8);
     }
 
-    public UUID create(FileMetadata metadata) throws IOException, InterruptedException {
+    public UUID create(FileMetadata metadata, String ripName) throws IOException, InterruptedException {
         CreateRip body = new CreateRip(
                 metadata.getFileName(),
                 metadata.getFileSize(),
                 metadata.getChunkSize(),
-                metadata.getChunkHashes().stream().map(FileChunkHash::getBytes).toList()
+                metadata.getChunkHashes().stream().map(FileChunkHash::getBytes).toList(),
+                ripName
         );
         HttpRequest request = HttpRequest.newBuilder(createUri)
+                .timeout(TIMEOUT)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body)))
                 .build();
@@ -96,10 +99,13 @@ public class TrackerClient implements AutoCloseable {
             String message = new String(response.body(), StandardCharsets.UTF_8);
             throw new IOException("Create rip failed: " + response.statusCode() + " " + message);
         }
-        return json.readValue(response.body(), CreatedRip.class).id();
+        UUID id = json.readValue(response.body(), CreatedRip.class).id();
+        if (id == null) throw new IOException("The tracker did not return a rip ID.");
+        return id;
     }
 
-    private record CreateRip(String fileName, long fileSize, int chunkSize, List<byte[]> chunkHashes) {}
+    private record CreateRip(String fileName, long fileSize, int chunkSize, List<byte[]> chunkHashes,
+                             @JsonInclude(JsonInclude.Include.NON_NULL) String ripName) {}
 
     private record CreatedRip(UUID id, String fileName, long fileSize, int chunkSize, List<byte[]> chunkHashes) {}
 }

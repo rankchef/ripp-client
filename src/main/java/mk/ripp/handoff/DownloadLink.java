@@ -9,6 +9,10 @@ public record DownloadLink(String trackerId, UUID ripId) {
     private static final Pattern RIP = Pattern.compile(
             "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}");
 
+    static boolean validTracker(String id) {
+        return TRACKER.matcher(id).matches();
+    }
+
     public static DownloadLink parse(String argument) {
         try {
             URI uri = URI.create(argument);
@@ -28,7 +32,7 @@ public record DownloadLink(String trackerId, UUID ripId) {
                         throw invalidLink();
                     }
                 }
-                if (tracker != null && rip != null && TRACKER.matcher(tracker).matches() && RIP.matcher(rip).matches()) {
+                if (tracker != null && rip != null && validTracker(tracker) && RIP.matcher(rip).matches()) {
                     return new DownloadLink(tracker, UUID.fromString(rip));
                 }
             }

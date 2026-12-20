@@ -23,7 +23,6 @@ import java.nio.file.Path;
 import java.text.NumberFormat;
 import java.util.List;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 
 public final class HandoffWindow {
@@ -37,13 +36,11 @@ public final class HandoffWindow {
     private final JButton stop = new JButton("Stop");
     private final JProgressBar progress = new JProgressBar();
     private final DownloadLink link;
-    private final CountDownLatch closed = new CountDownLatch(1);
     private Path folder = Path.of(System.getProperty("user.home"), "Downloads");
-    private Path savedPartial;
+    private DesktopDownload.Partial savedPartial;
     private DesktopDownload download;
     private SwingWorker<?, ?> loading;
     private boolean transferring;
-    private boolean finished;
     private boolean closeWhenStopped;
     private volatile boolean stopping;
 
@@ -51,16 +48,24 @@ public final class HandoffWindow {
         SwingUtilities.invokeLater(() -> {
             try {
                 if (arguments.length != 1) {
-                    throw new IllegalArgumentException("Open one RIPP download link at a time.");
+                    throw new IllegalArgumentException("Open one RIPP link at a time.");
+                }
+                if (SeedWindow.accepts(arguments[0])) {
+                    SeedWindow.open(false);
+                    return;
                 }
                 new HandoffWindow(DownloadLink.parse(arguments[0])).load();
             } catch (IllegalArgumentException e) {
-                JOptionPane.showMessageDialog(null, e.getMessage(), "RIPP download", JOptionPane.ERROR_MESSAGE);
+                JOptionPane.showMessageDialog(null, e.getMessage(), "RIPP", JOptionPane.ERROR_MESSAGE);
             }
         });
     }
 
-    public static void openCatalogue() {
+    public static void openSeeder() {
+        SwingUtilities.invokeLater(() -> SeedWindow.open(true));
+    }
+
+    static void openCatalogue() {
         SwingUtilities.invokeLater(() -> {
             try {
                 Desktop.getDesktop().browse(CatalogueHandoff.catalogueBase());
@@ -82,7 +87,7 @@ public final class HandoffWindow {
         var tracker = field();
         tracker.setText(link.trackerId());
         var fields = new JPanel(new GridLayout(0, 2, 8, 4));
-        addRow(fields, "File", name);
+        addRow(fields, "Save as", name);
         addRow(fields, "Size", size);
         addRow(fields, "Tracker", tracker);
         addRow(fields, "Destination folder", folderField);
@@ -118,9 +123,7 @@ public final class HandoffWindow {
         browse.addActionListener(event -> chooseFolder());
         stop.addActionListener(event -> requestStop());
         action.addActionListener(event -> {
-            if (finished) {
-                close();
-            } else if (download == null) {
+            if (download == null) {
                 load();
             } else {
                 transfer();
@@ -153,9 +156,9 @@ public final class HandoffWindow {
                     download = preview.download();
                     savedPartial = preview.savedPartial();
                     if (savedPartial != null) {
-                        folder = savedPartial.getParent();
+                        folder = savedPartial.file().getParent();
                     }
-                    name.setText(download.fileName());
+                    name.setText(savedPartial == null ? download.fileName() : savedPartial.fileName());
                     size.setText(NumberFormat.getIntegerInstance().format(download.fileSize()) + " bytes");
                     showFolder();
                     updateDownloadAction();
@@ -183,24 +186,26 @@ public final class HandoffWindow {
     }
 
     private void updateDownloadAction() {
-        action.setText(savedPartial != null && folder.equals(savedPartial.getParent()) ? "Resume" : "Download");
+        action.setText(savedPartial != null && folder.equals(savedPartial.file().getParent()) ? "Resume" : "Download");
     }
 
     private void showFolder() {
         folderField.setText(folder.toString());
         folderField.setCaretPosition(0);
-        status.setText(savedPartial == null ? "Choose where to save the file."
-                : "Saved progress: " + savedPartial);
+        status.setText((savedPartial == null ? "Choose where to save the file."
+                : "Saved progress: " + savedPartial.file())
+                + "\nAfter download, RIPP shares this file while the window stays open.");
     }
 
     private void transfer() {
-        if (savedPartial != null && !folder.equals(savedPartial.getParent())
+        if (savedPartial != null && !folder.equals(savedPartial.file().getParent())
                 && JOptionPane.showConfirmDialog(frame, "Start a fresh download in the selected folder? The previous file will be kept.",
                 "Change destination", JOptionPane.YES_NO_OPTION) != JOptionPane.YES_OPTION) {
             return;
         }
         stopping = false;
         transferring = true;
+        String fileName = name.getText();
         enableActions(false);
         stop.setEnabled(true);
         stop.setVisible(true);
@@ -209,12 +214,12 @@ public final class HandoffWindow {
         progress.setValue(0);
         progress.setVisible(true);
         new SwingWorker<Path, Integer>() {
-            private Path currentPartial = savedPartial;
+            private DesktopDownload.Partial currentPartial = savedPartial;
 
             @Override
             protected Path doInBackground() throws Exception {
                 try {
-                    return download.transfer(folder, savedPartial, count -> publish(count), () -> stopping);
+                    return download.transfer(folder, fileName, savedPartial, count -> publish(count), () -> stopping);
                 } catch (Exception e) {
                     try {
                         currentPartial = download.savedPartial();
@@ -248,21 +253,16 @@ public final class HandoffWindow {
                 savedPartial = currentPartial;
                 try {
                     Path path = get();
-                    finished = true;
-                    progress.setValue(progress.getMaximum());
-                    status.setText("Saved to " + path);
-                    action.setText("Close");
-                    action.setEnabled(true);
-                    startSeeding(path);
+                    SeedWindow.downloaded(frame, download.seed(path));
                 } catch (ExecutionException e) {
                     Throwable cause = e.getCause();
                     if (cause instanceof CancellationException && cause.getSuppressed().length == 0) {
                         status.setText(savedPartial == null ? "Download stopped."
-                                : "Download stopped. Saved progress: " + savedPartial);
+                                : "Download stopped. Saved progress: " + savedPartial.file());
                         updateDownloadAction();
                     } else {
                         String error = message(cause);
-                        status.setText(savedPartial == null ? error : error + "\nSaved progress: " + savedPartial);
+                        status.setText(savedPartial == null ? error : error + "\nSaved progress: " + savedPartial.file());
                         action.setText("Retry");
                     }
                     enableActions(true);
@@ -271,26 +271,6 @@ public final class HandoffWindow {
                 }
             }
         }.execute();
-    }
-
-    private void startSeeding(Path path) {
-        Thread.ofPlatform().name("ripp-seeding").start(() -> {
-            try {
-                download.seed(() -> {
-                    try {
-                        closed.await();
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                    }
-                });
-            } catch (Exception | LinkageError e) {
-                SwingUtilities.invokeLater(() -> {
-                    if (frame.isDisplayable()) {
-                        status.setText("Saved to " + path + "\nCould not announce the file for seeding.");
-                    }
-                });
-            }
-        });
     }
 
     private void requestStop() {
@@ -319,33 +299,33 @@ public final class HandoffWindow {
         if (loading != null) {
             loading.cancel(true);
         }
-        closed.countDown();
     }
 
     private void enableActions(boolean enabled) {
         action.setEnabled(enabled);
         browse.setEnabled(enabled);
+        name.setEditable(enabled && download != null);
     }
 
-    private static String message(Throwable error) {
+    static String message(Throwable error) {
         if (error instanceof LinkageError) {
             return "The WebRTC runtime could not start. Check the client installation.";
         }
         return error.getMessage() == null ? "The operation failed. Try again." : error.getMessage();
     }
 
-    private static JTextField field() {
+    static JTextField field() {
         var field = new JTextField(30);
         field.setEditable(false);
         return field;
     }
 
-    private static void addRow(JPanel fields, String title, JTextField value) {
+    static void addRow(JPanel fields, String title, JTextField value) {
         var label = new JLabel(title);
         label.setLabelFor(value);
         fields.add(label);
         fields.add(value);
     }
 
-    private record Preview(DesktopDownload download, Path savedPartial) {}
+    private record Preview(DesktopDownload download, DesktopDownload.Partial savedPartial) {}
 }
