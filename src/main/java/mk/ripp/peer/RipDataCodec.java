@@ -1,5 +1,6 @@
 package mk.ripp.peer;
 
+import mk.ripp.config.TransferLimits;
 import mk.ripp.peer.model.RipDataRequest;
 import mk.ripp.peer.model.RipDataResponse;
 import mk.ripp.peer.model.RipDataStatus;
@@ -11,10 +12,10 @@ import java.util.UUID;
 
 /** Binary layout for chunk requests and responses on a data channel. */
 public final class RipDataCodec {
-    /** WebRTC rejects a single data-channel message around this size, so responses are framed. */
-    private static final int MAX_PAYLOAD = 16 * 1024;
+    private static final int DEFAULT_REMOTE_MESSAGE_BYTES = 64 * 1024;
+    private static final String MAX_MESSAGE_ATTRIBUTE = "a=max-message-size:";
     private static final int REQUEST_BYTES = 16 + Integer.BYTES;
-    private static final int FRAME_HEADER = 16 + Integer.BYTES + Byte.BYTES + Integer.BYTES + Integer.BYTES + Integer.BYTES;
+    private static final int FRAME_HEADER = TransferLimits.RESPONSE_HEADER_BYTES;
 
     private RipDataCodec() {
     }
@@ -37,13 +38,38 @@ public final class RipDataCodec {
         return new RipDataRequest(ripId, sequence);
     }
 
-    public static List<ByteBuffer> encodeResponse(RipDataResponse response) {
+    /** Read the receive limit from the peer's data-channel SDP. See RFC 8841, section 6. */
+    public static int maxSendMessageBytes(String remoteSdp) {
+        if (remoteSdp == null) return DEFAULT_REMOTE_MESSAGE_BYTES;
+        boolean dataChannel = false;
+        for (String line : remoteSdp.split("\\R")) {
+            if (line.startsWith("m=")) {
+                dataChannel = line.startsWith("m=application ") && line.contains("SCTP");
+            } else if (dataChannel && line.startsWith(MAX_MESSAGE_ATTRIBUTE)) {
+                try {
+                    long limit = Long.parseLong(line.substring(MAX_MESSAGE_ATTRIBUTE.length()));
+                    if (limit == 0) return TransferLimits.MAX_MESSAGE_BYTES;
+                    if (limit > 0) return (int) Math.min(limit, TransferLimits.MAX_MESSAGE_BYTES);
+                } catch (NumberFormatException ignored) {
+                    // An invalid attribute is not a usable limit.
+                }
+                break;
+            }
+        }
+        return DEFAULT_REMOTE_MESSAGE_BYTES;
+    }
+
+    public static List<ByteBuffer> encodeResponse(RipDataResponse response, int messageLimit) {
+        int payloadLimit = Math.min(messageLimit, TransferLimits.MAX_MESSAGE_BYTES) - FRAME_HEADER;
+        if (payloadLimit <= 0) {
+            throw new IllegalArgumentException("Peer's message limit cannot carry a rip response.");
+        }
         byte[] data = response.data() == null ? new byte[0] : response.data();
-        int count = Math.max(1, (data.length + MAX_PAYLOAD - 1) / MAX_PAYLOAD);
+        int count = Math.max(1, Math.ceilDiv(data.length, payloadLimit));
         List<ByteBuffer> frames = new ArrayList<>(count);
         for (int index = 0; index < count; index++) {
-            int offset = index * MAX_PAYLOAD;
-            int length = Math.min(MAX_PAYLOAD, Math.max(0, data.length - offset));
+            int offset = index * payloadLimit;
+            int length = Math.min(payloadLimit, data.length - offset);
             ByteBuffer buffer = ByteBuffer.allocate(FRAME_HEADER + length);
             putUuid(buffer, response.ripId());
             buffer.putInt(response.sequence());

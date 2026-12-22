@@ -8,6 +8,7 @@ import mk.ripp.peer.PeerChannel;
 import mk.ripp.peer.RipDataCodec;
 import mk.ripp.peer.model.RipDataRequest;
 import mk.ripp.peer.model.RipDataResponse;
+import mk.ripp.peer.model.RipDataStatus;
 
 import java.nio.ByteBuffer;
 import java.util.HashSet;
@@ -37,6 +38,8 @@ public final class Seeder implements AutoCloseable {
         peers.add(peer);
         count.accept(peers.size());
         RTCDataChannel channel = peer.channel();
+        var remote = peer.connection().getRemoteDescription();
+        int messageLimit = RipDataCodec.maxSendMessageBytes(remote == null ? null : remote.sdp);
         channel.registerObserver(new RTCDataChannelObserver() {
             @Override
             public void onBufferedAmountChange(long previousAmount) {
@@ -53,8 +56,10 @@ public final class Seeder implements AutoCloseable {
             public void onMessage(RTCDataChannelBuffer buffer) {
                 try {
                     RipDataRequest request = RipDataCodec.decodeRequest(buffer.data);
-                    RipDataResponse response = data.read(request.ripId(), request.sequence());
-                    for (ByteBuffer frame : RipDataCodec.encodeResponse(response)) {
+                    RipDataResponse response = request.ripId().equals(peer.ripId())
+                            ? data.read(request.ripId(), request.sequence())
+                            : new RipDataResponse(request.ripId(), request.sequence(), RipDataStatus.NOT_FOUND, null);
+                    for (ByteBuffer frame : RipDataCodec.encodeResponse(response, messageLimit)) {
                         channel.send(new RTCDataChannelBuffer(frame, true));
                     }
                 } catch (Exception e) {

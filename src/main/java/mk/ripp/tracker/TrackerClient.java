@@ -43,6 +43,17 @@ public class TrackerClient implements AutoCloseable {
         return new FileMetadata(rip.fileName(), rip.fileSize(), rip.chunkSize(), hashes);
     }
 
+    public boolean hasRip(UUID id) throws IOException, InterruptedException {
+        var response = get("rips/" + id + "/seeders");
+        if (response.statusCode() == 404) {
+            return false;
+        }
+        if (response.statusCode() != 200) {
+            throw new IOException("Tracker rip lookup failed: HTTP " + response.statusCode());
+        }
+        return true;
+    }
+
     public List<UUID> seeders(UUID id) throws IOException, InterruptedException {
         HttpResponse<byte[]> response = get("rips/" + id + "/seeders");
         if (response.statusCode() != 200) {

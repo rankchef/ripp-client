@@ -16,12 +16,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import mk.ripp.tracker.model.IncomingAnswer;
 
-public final class PeerConnector {
+public final class PeerConnector implements AutoCloseable {
     private static final long CONNECT_TIMEOUT_SECONDS = 30;
 
     private final TrackerSocket tracker;
     private final Rtc rtc;
     private final Map<UUID, Pending> pending = new ConcurrentHashMap<>();
+    private boolean closed;
 
     public PeerConnector(TrackerSocket tracker, Rtc rtc) {
         this.tracker = tracker;
@@ -29,7 +30,8 @@ public final class PeerConnector {
         tracker.onAnswer(this::onAnswer);
     }
 
-    public CompletableFuture<PeerChannel> connect(UUID seederId, UUID ripId) {
+    public synchronized CompletableFuture<PeerChannel> connect(UUID seederId, UUID ripId) {
+        if (closed) return CompletableFuture.failedFuture(new IllegalStateException("Tracker session closed"));
         Rtc.Connection connection = rtc.create(ignored -> {});
         RTCDataChannel channel = connection.pc().createDataChannel(ripId.toString(), new RTCDataChannelInit());
         Pending request = new Pending(connection, new CompletableFuture<>());
@@ -58,7 +60,9 @@ public final class PeerConnector {
         });
 
         connection.localSdp()
-                .thenAcceptAsync(sdp -> tracker.offer(seederId, ripId, sdp))
+                .thenAcceptAsync(sdp -> {
+                    if (!result.isDone()) tracker.offer(seederId, ripId, sdp);
+                })
                 .exceptionally(error -> {
                     result.completeExceptionally(error);
                     return null;
@@ -87,6 +91,13 @@ public final class PeerConnector {
                     request.result().completeExceptionally(error);
                     return null;
                 });
+    }
+
+    @Override
+    public synchronized void close() {
+        closed = true;
+        pending.values().forEach(request ->
+                request.result().completeExceptionally(new IllegalStateException("Tracker session closed")));
     }
 
     private record Pending(Rtc.Connection connection, CompletableFuture<PeerChannel> result) {}

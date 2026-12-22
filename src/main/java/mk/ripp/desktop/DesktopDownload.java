@@ -1,14 +1,15 @@
-package mk.ripp.handoff;
+package mk.ripp.desktop;
 
+import mk.ripp.config.ClientPaths;
 import mk.ripp.file.DownloadFileName;
 import mk.ripp.file.model.FileMetadata;
-import mk.ripp.peer.Rtc;
-import mk.ripp.peer.downloader.DownloadSession;
+import mk.ripp.peer.downloader.Downloader;
 import mk.ripp.peer.downloader.RipDataWriter;
 import mk.ripp.store.DownloadingRipStore;
 import mk.ripp.store.SeedingRipStore;
 
 import java.io.IOException;
+import java.net.URI;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
@@ -21,39 +22,37 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.Locale;
-import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
 
 final class DesktopDownload {
-    private final DownloadLink link;
-    private final CatalogueHandoff.Resolved resolved;
+    private final UUID ripId;
+    private final URI tracker;
+    private final FileMetadata metadata;
     private final Path stateRoot;
     private final Path trackerState;
 
-    DesktopDownload(DownloadLink link, CatalogueHandoff.Resolved resolved) throws IOException {
-        this.link = link;
-        this.resolved = resolved;
-        validateMetadata(resolved.metadata());
-        stateRoot = CatalogueHandoff.stateRoot();
-        trackerState = trackerState(link.trackerId());
-    }
-
-    static Path trackerState(String id) {
-        return CatalogueHandoff.stateRoot().resolve("trackers").resolve(hashKey(id));
+    DesktopDownload(UUID ripId, URI tracker, String storageKey, FileMetadata metadata) throws IOException {
+        this.ripId = ripId;
+        this.tracker = tracker;
+        this.metadata = metadata;
+        validateMetadata(metadata);
+        stateRoot = ClientPaths.stateRoot();
+        trackerState = stateRoot.resolve("trackers").resolve(hashKey(storageKey));
     }
 
     String fileName() {
-        return resolved.metadata().getFileName();
+        return metadata.getFileName();
     }
 
     long fileSize() {
-        return resolved.metadata().getFileSize();
+        return metadata.getFileSize();
     }
 
     int totalChunks() {
-        return resolved.metadata().getTotalChunks();
+        return metadata.getTotalChunks();
     }
 
     Partial savedPartial() {
@@ -62,12 +61,12 @@ final class DesktopDownload {
             return null;
         }
         try (var downloads = new DownloadingRipStore(database)) {
-            return downloads.find(link.ripId()).map(Partial::from).orElse(null);
+            return downloads.find(ripId).map(Partial::from).orElse(null);
         }
     }
 
-    Path transfer(Path folder, String fileName, Partial confirmedPartial, IntConsumer progress,
-                  BooleanSupplier cancelled) throws Exception {
+    Path transfer(Path folder, String fileName, IntConsumer progress, BooleanSupplier cancelled,
+                  TrackerSession session) throws Exception {
         checkCancelled(cancelled);
         if (!DownloadFileName.isValid(fileName)) {
             throw new IOException("Enter a valid filename without a folder path.");
@@ -77,25 +76,27 @@ final class DesktopDownload {
         if (System.getProperty("os.name").startsWith("Windows")) {
             outputKey = outputKey.toLowerCase(Locale.ROOT);
         }
-        try (var ripLock = acquire(trackerState, link.ripId().toString(), "This rip already has an active download.");
+        try (var ripLock = acquire(trackerState, ripId.toString(), "This rip already has an active download.");
              var outputLock = acquire(stateRoot.resolve("outputs"), hashKey(outputKey), "This destination already has an active download.");
              var downloads = new DownloadingRipStore(trackerState.resolve("downloads.db"));
-             var seeding = new SeedingRipStore(trackerState.resolve("seeding.db"))) {
+             var seeding = new SeedingRipStore(tracker)) {
+            var stored = downloads.find(ripId).orElse(null);
             if (Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) {
+                if (recoverCompleted(destination, stored, seeding)) {
+                    downloads.remove(ripId);
+                    return destination;
+                }
                 throw occupied(destination);
             }
             if (!Files.isDirectory(destination.getParent()) || !Files.isWritable(destination.getParent())) {
                 throw new IOException("Choose a writable destination folder.");
             }
-            var stored = downloads.find(link.ripId()).orElse(null);
-            if (!Objects.equals(confirmedPartial, stored == null ? null : Partial.from(stored))) {
-                throw new IOException("Saved progress changed. Review the destination and try again.");
-            }
             var download = prepare(downloads, destination.getParent(), fileName, stored);
             progress.accept(download.completed().cardinality());
             checkCancelled(cancelled);
             if (!download.done()) {
-                downloadRemaining(downloads, seeding, download, progress, cancelled);
+                new Downloader(session.client(), session.connector(), downloads)
+                        .transfer(download, progress, cancelled);
             }
             checkCancelled(cancelled);
             try (var partial = FileChannel.open(download.file(), StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
@@ -109,8 +110,8 @@ final class DesktopDownload {
             } catch (FileAlreadyExistsException e) {
                 throw occupied(destination);
             }
-            seeding.save(link.ripId(), destination, resolved.metadata());
-            downloads.remove(link.ripId());
+            seeding.save(ripId, destination, metadata);
+            downloads.remove(ripId);
             return destination;
         }
     }
@@ -121,40 +122,43 @@ final class DesktopDownload {
         }
     }
 
-    DesktopSeed seed(Path path) {
-        return new DesktopSeed(new CatalogueHandoff.Target(link.trackerId(), resolved.tracker()),
-                link.ripId(), path, resolved.metadata());
-    }
-
-    private void downloadRemaining(DownloadingRipStore downloads, SeedingRipStore seeding,
-                                   DownloadingRipStore.Download download, IntConsumer progress,
-                                   BooleanSupplier cancelled) throws Exception {
-        try (var rtc = new Rtc();
-             var session = new DownloadSession(resolved.tracker(), rtc, downloads, seeding)) {
-            session.connect().transfer(download, progress, cancelled);
+    private boolean recoverCompleted(Path destination, DownloadingRipStore.Download stored,
+                                     SeedingRipStore seeding) throws IOException {
+        boolean registered = seeding.find(ripId).filter(rip -> rip.file().equals(destination)).isPresent();
+        boolean moved = stored != null && stored.done() && !Files.exists(stored.file(), LinkOption.NOFOLLOW_LINKS);
+        if ((!registered && !moved) || !Files.isRegularFile(destination, LinkOption.NOFOLLOW_LINKS)
+                || Files.size(destination) != fileSize()) {
+            return false;
         }
+        var all = new java.util.BitSet(totalChunks());
+        all.set(0, totalChunks());
+        var completed = new DownloadingRipStore.Download(ripId, destination, metadata, all);
+        if (RipDataWriter.verifySaved(completed).cardinality() != totalChunks()) {
+            return false;
+        }
+        seeding.save(ripId, destination, metadata);
+        return true;
     }
 
     private DownloadingRipStore.Download prepare(DownloadingRipStore downloads, Path folder, String fileName,
                                                   DownloadingRipStore.Download stored) throws IOException {
-        var metadata = resolved.metadata();
         if (stored != null && folder.equals(stored.file().getParent())
                 && Files.isRegularFile(stored.file(), LinkOption.NOFOLLOW_LINKS)
                 && stored.metadata().getFileSize() == metadata.getFileSize()
                 && stored.metadata().getChunkSize() == metadata.getChunkSize()
                 && stored.metadata().getChunkHashes().equals(metadata.getChunkHashes())) {
             var verified = RipDataWriter.verifySaved(stored);
-            downloads.saveCompleted(link.ripId(), verified, metadata.getTotalChunks());
+            downloads.saveCompleted(ripId, verified, metadata.getTotalChunks());
             if (!fileName.equals(stored.metadata().getFileName())) {
-                downloads.saveFileName(link.ripId(), fileName);
+                downloads.saveFileName(ripId, fileName);
             }
-            return downloads.find(link.ripId()).orElseThrow();
+            return downloads.find(ripId).orElseThrow();
         }
         Path partial = Files.createTempFile(folder, ".ripp-", ".part");
         try {
             var localMetadata = new FileMetadata(fileName, metadata.getFileSize(), metadata.getChunkSize(),
                     metadata.getChunkHashes());
-            return downloads.restart(link.ripId(), partial, localMetadata);
+            return downloads.restart(ripId, partial, localMetadata);
         } catch (RuntimeException e) {
             Files.deleteIfExists(partial);
             throw e;

@@ -4,26 +4,19 @@ import dev.onvoid.webrtc.RTCDataChannel;
 import dev.onvoid.webrtc.RTCDataChannelBuffer;
 import dev.onvoid.webrtc.RTCDataChannelObserver;
 import dev.onvoid.webrtc.RTCDataChannelState;
-import mk.ripp.file.DownloadFileName;
-import mk.ripp.file.model.FileMetadata;
 import mk.ripp.peer.PeerChannel;
 import mk.ripp.peer.RipDataCodec;
-import mk.ripp.peer.Rtc;
 import mk.ripp.peer.model.RipDataRequest;
 import mk.ripp.peer.model.RipDataResponse;
 import mk.ripp.peer.model.RipDataStatus;
 import mk.ripp.store.DownloadingRipStore;
-import mk.ripp.store.SeedingRipStore;
 import mk.ripp.tracker.TrackerClient;
-import mk.ripp.tracker.TrackerSocket;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
@@ -34,53 +27,13 @@ public final class Downloader {
     private final TrackerClient tracker;
     private final PeerConnector peers;
     private final DownloadingRipStore downloads;
-    private final SeedingRipStore seeding;
     private final RipDataWriter writer;
 
-    public Downloader(
-            TrackerClient tracker,
-            TrackerSocket socket,
-            Rtc rtc,
-            DownloadingRipStore downloads,
-            SeedingRipStore seeding
-    ) {
+    public Downloader(TrackerClient tracker, PeerConnector peers, DownloadingRipStore downloads) {
         this.tracker = tracker;
-        this.peers = new PeerConnector(socket, rtc);
+        this.peers = peers;
         this.downloads = downloads;
-        this.seeding = seeding;
         this.writer = new RipDataWriter(downloads);
-    }
-
-    public DownloadingRipStore.Download download(UUID ripId, Path directory) throws Exception {
-        FileMetadata metadata = tracker.metadata(ripId);
-        return download(ripId, directory, metadata.getFileName(), metadata);
-    }
-
-    public DownloadingRipStore.Download download(UUID ripId, Path directory, String fileName, FileMetadata metadata)
-            throws Exception {
-        var download = downloads.find(ripId).orElse(null);
-        if (download == null) {
-            if (!DownloadFileName.isValid(fileName)) {
-                throw new IOException("Enter a valid filename without a folder path.");
-            }
-            Files.createDirectories(directory);
-            Path file = Files.createFile(directory.resolve(fileName));
-            try {
-                download = downloads.restart(ripId, file, metadata);
-            } catch (RuntimeException e) {
-                try {
-                    Files.deleteIfExists(file);
-                } catch (IOException cleanupFailure) {
-                    e.addSuppressed(cleanupFailure);
-                }
-                throw e;
-            }
-        }
-        transfer(download, ignored -> {}, () -> false);
-        var completed = fresh(ripId);
-        seeding.save(ripId, completed.file(), completed.metadata());
-        downloads.remove(ripId);
-        return completed;
     }
 
     public void transfer(DownloadingRipStore.Download download, IntConsumer progress,
@@ -105,7 +58,7 @@ public final class Downloader {
             UUID seederId = seeders.get(index % seeders.size());
             boolean advanced;
             try {
-                PeerChannel peer = peers.connect(seederId, ripId).join();
+                PeerChannel peer = connect(seederId, ripId, cancelled);
                 try {
                     advanced = pull(peer, ripId, progress, cancelled);
                 } finally {
@@ -136,7 +89,7 @@ public final class Downloader {
         boolean advanced = false;
         for (int sequence : download.missing()) {
             checkCancelled(cancelled);
-            RipDataResponse response = request(peer, new RipDataRequest(ripId, sequence));
+            RipDataResponse response = request(peer, new RipDataRequest(ripId, sequence), cancelled);
             if (response.status() != RipDataStatus.OK || !response.ripId().equals(ripId) || response.sequence() != sequence) {
                 return advanced;
             }
@@ -155,7 +108,28 @@ public final class Downloader {
         }
     }
 
-    private RipDataResponse request(PeerChannel peer, RipDataRequest request) throws Exception {
+    private PeerChannel connect(UUID seederId, UUID ripId, BooleanSupplier cancelled) throws Exception {
+        var connection = peers.connect(seederId, ripId);
+        try {
+            return await(connection, cancelled);
+        } catch (CancellationException | InterruptedException e) {
+            if (!connection.cancel(false)) connection.thenAccept(PeerChannel::close);
+            throw e;
+        }
+    }
+
+    private static <T> T await(CompletableFuture<T> future, BooleanSupplier cancelled) throws Exception {
+        while (true) {
+            checkCancelled(cancelled);
+            try {
+                return future.get(250, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException ignored) {
+                // Check for pause or shutdown while the connection or response is pending.
+            }
+        }
+    }
+
+    private RipDataResponse request(PeerChannel peer, RipDataRequest request, BooleanSupplier cancelled) throws Exception {
         CompletableFuture<RipDataResponse> reply = new CompletableFuture<>();
         RipDataCodec.Assembler frames = new RipDataCodec.Assembler();
         RTCDataChannel channel = peer.channel();
@@ -185,8 +159,9 @@ public final class Downloader {
         });
         try {
             channel.send(new RTCDataChannelBuffer(RipDataCodec.encodeRequest(request), true));
-            return reply.orTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS).join();
+            return await(reply.orTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS), cancelled);
         } finally {
+            reply.cancel(false);
             channel.unregisterObserver();
         }
     }

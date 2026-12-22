@@ -1,18 +1,17 @@
 RIPP for Windows x64
 
-Extract this ZIP, open PowerShell in the extracted RIPP-Windows-x64 folder,
-and run the installer with the catalogue URL supplied by your RIPP operator.
+Extract this ZIP and open RIPP\RIPP.exe. To install a copy, open PowerShell
+in the extracted RIPP-Windows-x64 folder and run:
 
-    .\Install-RIPP.ps1 -CatalogueBaseUrl 'https://your-catalogue.example/'
+    .\Install-RIPP.ps1
 
-Choose Seed a rip in the catalogue, browse for a file and select Start seeding.
-Copy link shares the catalogue page. Closing the window stops sharing.
-RIPP.exe opens the seeding window directly. Choose Open catalogue to search,
-then Open in RIPP on a rip's catalogue page to download it. The bundled
-RIPP-CLI.exe provides the interactive seed and download commands.
+RIPP.exe opens the desktop app and starts sharing your saved rips.
+Use Publish rip to select a file and enter a tracker URL. Copy the resulting
+rip URL and paste it into Add download to queue a download.
+Closing the app stops sharing. The queue resumes when you reopen RIPP.
 
 To upgrade, close RIPP and run the same command from the new package.
-To remove the client and URL protocol registration, close RIPP and run:
+To remove the installed client, close RIPP and run:
 
     .\Install-RIPP.ps1 -Uninstall
 

@@ -8,11 +8,11 @@ This repository is the **client**: the program that owns a file, publishes it, a
 
 A shared file is a **rip**. Publishing one does three things:
 
-1. Split the file into 512 KB chunks and hash each chunk with SHA-256. Those hashes are how a downloader later checks that a chunk is intact.
+1. Split the file into chunks and hash each chunk with SHA-256. The default chunk size is 262,111 bytes, which leaves 33 bytes for the response header inside a 256 KiB data-channel message.
 2. Register the filename, size, chunk size and ordered chunk hashes with `POST /rips/create`. Every publication gets a new ID, even if you select the same file again. Seeding a completed download keeps its original ID. [Tracker API](https://github.com/rankchef/ripp-server)
-3. Save or update the returned rip ID and local file path in the CLI's `data/seeder.db`, so the peer can serve the selected file.
+3. Save or update the returned rip ID and local file path in the shared seeding database, `%LOCALAPPDATA%\RIPP\seeding.db` on Windows or `~/.ripp/seeding.db` when `LOCALAPPDATA` is unset. Each row is keyed by the tracker base URL and rip ID.
 
-The client opens a WebSocket to the tracker and announces only the current rip. Older records remain in the local database and are not shared automatically.
+The desktop client announces its verified files on one WebSocket per tracker. Databases from before the shared seeding database stay on disk. Republishing or downloading with this version adds an entry to the shared database.
 
 ## Talking to another peer
 
@@ -34,40 +34,24 @@ Each attempt waits up to 30 seconds. If the answer or the data channel never arr
 | `mk.ripp.tracker` | HTTP create call, and the WebSocket for announce / offer / answer |
 | `mk.ripp.peer` | WebRTC connections, seeding, and downloading |
 
-The client is a Java 24 Maven project. It uses Jackson for JSON, SQLite for the local rip list, and [webrtc-java](https://github.com/devopvoid/webrtc-java) for peer connections. The CLI uses `http://34.118.24.236:7070/` by default. Set `RIPP_TRACKER_BASE_URL` to use a different tracker.
+The client is a Java 24 Maven project. It uses Jackson for JSON, SQLite for the local rip list, and [webrtc-java](https://github.com/devopvoid/webrtc-java) for peer connections. The tracker field starts with `http://34.118.24.236:7070/`. Set `RIPP_TRACKER_BASE_URL` to change that default.
 
-## Catalogue seeding and downloads
+## Desktop seeding and downloads
 
-Run `mk.ripp.Main` with no arguments or with `seed` to open the file picker window. Without a configured catalogue, direct launches use the same tracker as the CLI and offer **Copy rip ID**. Set `RIPP_TRACKER_BASE_URL` to override the default. With a configured catalogue you can also select **Open catalogue** to find downloads. An unavailable configured catalogue produces a retry prompt.
+Run `mk.ripp.Main` with no arguments to open the desktop app. It verifies saved files and starts seeding them on their original trackers. Missing or changed files are shown in the **Seeding** tab. The app reconnects and refreshes announcements while it is open.
 
-Use `mk.ripp.Main --cli` for the interactive text menu, or `--cli seed` and `--cli download` for individual commands.
+Choose **Publish rip** to pick a file and enter the tracker URL. You can set the chunk size to any whole number of bytes from 1 to 262,111. The tracker receives the filename, size and chunk metadata. Each chunk fits in one data-channel message when the peer advertises a large enough receive limit. RIPP splits responses for older, larger chunks or peers with a smaller receive limit.
 
-Choose **Seed a rip** in the catalogue to open `ripp://seed`. The client asks its configured catalogue for an available tracker. Choose a local file and check the displayed tracker before selecting **Start seeding**. The tracker receives the filename, size and chunk metadata. Peers download the file directly from the client.
+Enter a **Rip name** when publishing to give the rip a title on the tracker. The field is optional and accepts up to 120 characters. Downloads use the original filename by default.
 
-Enter a **Rip name** when publishing from the desktop or CLI to give the rip a searchable catalogue title. The field is optional and accepts up to 120 characters. A blank name uses the filename in the catalogue. Downloads use the original filename.
+Copy a rip URL from the publish dialog or the **Seeding** tab, then paste it in **Add download** and choose a destination. A rip URL looks like `https://exampletracker.com/rip/123e4567-e89b-12d3-a456-426614174000`. The app uses it to identify the tracker and rip. The queue survives restart and completed downloads seed under their original rip IDs. Use **Pause** to keep a download paused across restarts, and **Resume** to continue it. Removing a job from the queue leaves its saved chunks on disk.
 
-New seeds and completed downloads show the same live peer count and **Copy link** action. Keep the window open and the file in place. **Stop seeding** or closing the window ends this session. The catalogue listing and local file remain. Selecting the same file for a new publication creates a new rip.
+The desktop app keeps partial files in the selected folder, records verified chunks in per-tracker databases, and saves the queue in `%LOCALAPPDATA%\RIPP\download-queue.db`. Existing queued downloads keep their saved progress. Completed rips are saved in the shared seeding database.
 
-Search returns up to 25 ranked rows. Choose the tracker you want even if multiple rows share a filename. The desktop client keeps that exact source. Public trackers require HTTPS and public addresses. For a local demo, use the same numeric loopback or LAN address in both the installed HTTP catalogue URL and the advertised tracker URL.
-
-The Windows installer stores the trusted catalogue URL in its application image. For a developer launch, set `RIPP_CATALOGUE_BASE_URL` or the JVM property `-Dripp.catalogueBaseUrl=...`. Each catalogue tracker URL must be reachable from the peer's PC. The client resolves the tracker and rip IDs through the catalogue, then uses that tracker for metadata and signaling.
-
-With the compiled client and its dependencies on the classpath, launch a link directly in PowerShell:
-
-```powershell
-$env:RIPP_CATALOGUE_BASE_URL = 'http://127.0.0.1:7080/'
-java -cp '<client classpath>' mk.ripp.Main 'ripp://seed'
-java -cp '<client classpath>' mk.ripp.Main 'ripp://download?trackerId=<tracker-id>&ripId=<uuid>'
-```
-
-Add `--inspect-download` before the URI to print the resolved tracker and file details for a local check. The desktop window asks for a destination before transferring and defaults to the user's Downloads folder. It keeps partial progress under the selected folder and tracks it in per-tracker databases under `%LOCALAPPDATA%\RIPP`. After a successful download, the open window lets the client seed the file. The legacy CLI continues using its working-directory databases.
-
-**Save as** defaults to the original filename. Edit it to save a local copy under another name. If that name is already in use in the destination folder, choose a different name or folder. The CLI asks for **Save as** before a new download. Press Enter to use the original filename.
+**Save as** defaults to the original filename. Edit it to save a local copy under another name. If that name is already in use in the destination folder, choose a different name or folder.
 
 ## Windows x64 package
 
 On Windows x64 with Maven and a JDK with `jpackage`, run `./packaging/Build-WindowsPackage.ps1` from the client directory. It writes `target/RIPP-Windows-x64.zip` with the Java runtime, SQLite, and Windows WebRTC libraries.
 
-Extract the ZIP, open PowerShell in the extracted `RIPP-Windows-x64` folder, and run `./Install-RIPP.ps1 -CatalogueBaseUrl 'https://your-catalogue.example/'` with the catalogue's actual URL. The installer registers the `ripp:` handler for the current Windows user. The installed `RIPP.exe` opens the seeding window when launched directly. `RIPP-CLI.exe` opens the interactive commands. To upgrade, close RIPP and rerun the installer from the new package. To remove the launcher and handler while keeping transfer data, close RIPP and run `./Install-RIPP.ps1 -Uninstall` from the extracted package.
-
-A local Windows smoke test used the live tracker and two client peers. Bob retried after a zero-seeder response, interrupted after the first verified chunk, resumed into a chosen folder, and obtained the same SHA-256 as Alice's multi-chunk source. Separate checks saved an empty file with a Unicode name and used the packaged launcher to resolve the same UUID under two tracker IDs. The ZIP passed local installation, upgrade, and removal checks. The release test still needs an uninterrupted browser-to-client run on a clean Windows profile.
+Extract the ZIP and open `RIPP/RIPP.exe`. Keep the full folder together so the launcher can access its bundled Java runtime and libraries. To install a copy, run `./Install-RIPP.ps1` from the extracted package. To upgrade, close RIPP and rerun the installer from the new package. To remove the installed app while keeping transfer data, close RIPP and run `./Install-RIPP.ps1 -Uninstall`.

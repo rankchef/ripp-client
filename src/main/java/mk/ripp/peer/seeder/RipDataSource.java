@@ -12,34 +12,30 @@ import java.util.UUID;
 import java.util.function.Function;
 
 public final class RipDataSource {
-    private final Function<UUID, Optional<SeedingRipStore.SeededRip>> find;
-    private final FileSplitter files;
-    private final FileMetadata expected;
+    private final Function<UUID, Optional<SeedingRipStore.StoredRip>> find;
+    private final FileSplitter files = new FileSplitter();
 
-    public RipDataSource(SeedingRipStore rips, FileSplitter files) {
-        this.find = rips::find;
-        this.files = files;
-        this.expected = null;
+    public RipDataSource(Function<UUID, Optional<SeedingRipStore.StoredRip>> find) {
+        this.find = find;
     }
 
     // A desktop window shares only the selected file, even if other rips are saved locally.
     public RipDataSource(SeedingRipStore.SeededRip rip, FileMetadata expected) {
-        this.find = id -> rip.id().equals(id) ? Optional.of(rip) : Optional.empty();
-        this.files = new FileSplitter();
-        this.expected = expected;
+        this(id -> rip.id().equals(id) ? Optional.of(new SeedingRipStore.StoredRip(rip, expected)) : Optional.empty());
     }
 
     public RipDataResponse read(UUID ripId, int sequence) {
         if (sequence < 0) {
             throw new IllegalArgumentException("sequence must be >= 0");
         }
-        Optional<SeedingRipStore.SeededRip> rip = find.apply(ripId);
-        if (rip.isEmpty() || (expected != null && sequence >= expected.getTotalChunks())) {
+        var rip = find.apply(ripId);
+        if (rip.isEmpty() || sequence >= rip.get().metadata().getTotalChunks()) {
             return new RipDataResponse(ripId, sequence, RipDataStatus.NOT_FOUND, null);
         }
         try {
-            FileChunk chunk = files.readChunk(rip.get().file(), sequence, rip.get().chunkSize());
-            if (expected != null && !expected.getChunkHashes().get(sequence).equals(FileSplitter.digest(chunk.getData()))) {
+            var source = rip.get().source();
+            FileChunk chunk = files.readChunk(source.file(), sequence, source.chunkSize());
+            if (!rip.get().metadata().getChunkHashes().get(sequence).equals(FileSplitter.digest(chunk.getData()))) {
                 return new RipDataResponse(ripId, sequence, RipDataStatus.ERROR, null);
             }
             return new RipDataResponse(ripId, sequence, RipDataStatus.OK, chunk.getData());

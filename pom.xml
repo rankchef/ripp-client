@@ -11,6 +11,7 @@
     <properties>
         <maven.compiler.release>24</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <ripp.buildDirectory>${project.basedir}/target</ripp.buildDirectory>
         <ripp.runtimeDirectory>${project.build.directory}/dependency</ripp.runtimeDirectory>
     </properties>
 
@@ -33,6 +34,7 @@
     </dependencies>
 
     <build>
+        <directory>${ripp.buildDirectory}</directory>
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

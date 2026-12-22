@@ -1,5 +1,6 @@
 package mk.ripp.rip;
 
+import mk.ripp.config.TransferLimits;
 import mk.ripp.file.FileSplitter;
 import mk.ripp.file.model.FileChunkHash;
 import mk.ripp.file.model.FileMetadata;
@@ -26,14 +27,17 @@ public class RipCreator {
     }
 
     public UUID create(Path file) throws IOException, InterruptedException {
-        return create(file, files.createMetadata(file));
+        return create(file, FileSplitter.DEFAULT_CHUNK_SIZE, null);
     }
 
-    public UUID create(Path file, FileMetadata metadata) throws IOException, InterruptedException {
-        return create(file, metadata, null);
+    public UUID create(Path file, int chunkSize, String ripName) throws IOException, InterruptedException {
+        if (chunkSize <= 0 || chunkSize > TransferLimits.MAX_CHUNK_BYTES) {
+            throw new IllegalArgumentException("Chunk size must be between 1 and " + TransferLimits.MAX_CHUNK_BYTES + " bytes.");
+        }
+        return create(file, files.createMetadata(file, chunkSize), validateRipName(ripName));
     }
 
-    public UUID create(Path file, FileMetadata metadata, String ripName) throws IOException, InterruptedException {
+    private UUID create(Path file, FileMetadata metadata, String ripName) throws IOException, InterruptedException {
         check(metadata);
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         UUID id = tracker.create(metadata, ripName);

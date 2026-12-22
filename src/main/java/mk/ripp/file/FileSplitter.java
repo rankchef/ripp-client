@@ -1,5 +1,6 @@
 package mk.ripp.file;
 
+import mk.ripp.config.TransferLimits;
 import mk.ripp.file.model.FileChunk;
 import mk.ripp.file.model.FileChunkHash;
 import mk.ripp.file.model.FileMetadata;
@@ -15,23 +16,28 @@ import java.util.List;
 
 public class FileSplitter {
 
-    public static final int DEFAULT_CHUNK_SIZE = 512 * 1024; // 512 KB
+    public static final int DEFAULT_CHUNK_SIZE = TransferLimits.MAX_CHUNK_BYTES;
 
     public FileMetadata createMetadata(Path filePath) throws IOException {
         return createMetadata(filePath, DEFAULT_CHUNK_SIZE);
     }
 
     public FileMetadata createMetadata(Path filePath, int chunkSize) throws IOException {
+        if (chunkSize <= 0) {
+            throw new IllegalArgumentException("Chunk size must be positive.");
+        }
         List<FileChunkHash> hashes = new ArrayList<>();
 
         try (RandomAccessFile file = new RandomAccessFile(filePath.toFile(), "r")) {
             long fileSize = file.length();
-            byte[] buffer = new byte[chunkSize];
-            int read;
-            while ((read = file.read(buffer)) > 0) {
+            byte[] buffer = new byte[(int) Math.min(chunkSize, fileSize)];
+            for (long remaining = fileSize; remaining > 0;) {
                 if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException();
+                int read = (int) Math.min(chunkSize, remaining);
+                file.readFully(buffer, 0, read);
                 byte[] chunkData = read == buffer.length ? buffer : Arrays.copyOf(buffer, read);
                 hashes.add(digest(chunkData));
+                remaining -= read;
             }
 
             String fileName = filePath.getFileName().toString();

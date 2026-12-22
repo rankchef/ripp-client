@@ -36,6 +36,10 @@ public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
         return disconnected.copy();
     }
 
+    public boolean isDisconnected() {
+        return disconnected.isDone();
+    }
+
     @Override
     public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
         disconnected.complete(null);
@@ -93,7 +97,7 @@ public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
         send(new OutgoingAnswer(to, sdp));
     }
 
-    private void send(ClientMessage message) {
+    private synchronized void send(ClientMessage message) {
         try {
             String text = json.writerFor(ClientMessage.class).writeValueAsString(message);
             socket.sendText(text, true).join();
