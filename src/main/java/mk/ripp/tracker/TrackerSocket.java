@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import mk.ripp.tracker.model.Announce;
+import mk.ripp.tracker.model.AnnounceResult;
 import mk.ripp.tracker.model.ClientMessage;
 import mk.ripp.tracker.model.IncomingAnswer;
 import mk.ripp.tracker.model.IncomingOffer;
@@ -19,9 +20,13 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
+    private static final long ANNOUNCE_TIMEOUT_SECONDS = 5;
     private final ObjectMapper json = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     private final StringBuilder incoming = new StringBuilder();
@@ -31,6 +36,7 @@ public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
     private volatile Consumer<IncomingOffer> offers;
     private volatile Consumer<IncomingAnswer> answers;
     private final CompletableFuture<Void> disconnected = new CompletableFuture<>();
+    private final AtomicReference<CompletableFuture<AnnounceResult>> pendingAnnounce = new AtomicReference<>();
 
     public CompletableFuture<Void> disconnected() {
         return disconnected.copy();
@@ -42,13 +48,19 @@ public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
 
     @Override
     public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
-        disconnected.complete(null);
+        markDisconnected(new IllegalStateException("Tracker WebSocket closed: " + statusCode));
         return null;
     }
 
     @Override
     public void onError(WebSocket webSocket, Throwable error) {
+        markDisconnected(error);
+    }
+
+    private void markDisconnected(Throwable error) {
         disconnected.complete(null);
+        var pending = pendingAnnounce.get();
+        if (pending != null) pending.completeExceptionally(error);
     }
 
     public TrackerSocket(URI baseUri) {
@@ -75,6 +87,7 @@ public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
 
     @Override
     public void close() {
+        markDisconnected(new IllegalStateException("Tracker session was closed."));
         offers = ignored -> {};
         answers = ignored -> {};
         WebSocket webSocket = socket;
@@ -85,7 +98,25 @@ public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
         http.shutdownNow();
     }
 
-    public void announce(List<UUID> rips) {
+    public AnnounceResult announce(List<UUID> rips)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        var requested = List.copyOf(rips);
+        var pending = new CompletableFuture<AnnounceResult>();
+        if (!pendingAnnounce.compareAndSet(null, pending)) {
+            throw new IllegalStateException("An announce is already pending.");
+        }
+        try {
+            if (isDisconnected()) throw new IllegalStateException("Tracker WebSocket is closed.");
+            send(new Announce(requested));
+            var result = pending.get(ANNOUNCE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            result.checkAgainst(requested);
+            return result;
+        } finally {
+            pendingAnnounce.compareAndSet(pending, null);
+        }
+    }
+
+    public void announceWithoutResult(List<UUID> rips) {
         send(new Announce(rips));
     }
 
@@ -130,10 +161,21 @@ public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
             switch (message.path("type").asText()) {
                 case "offer" -> onIncomingOffer(message);
                 case "answer" -> onIncomingAnswer(message);
+                case "announceResult" -> onAnnounceResult(message);
                 default -> System.out.println(text);
             }
         } catch (Exception e) {
             System.err.println("Could not handle tracker message " + text + ": " + e.getMessage());
+        }
+    }
+
+    private void onAnnounceResult(JsonNode message) {
+        var pending = pendingAnnounce.get();
+        if (pending == null) return;
+        try {
+            pending.complete(json.treeToValue(message, AnnounceResult.class));
+        } catch (Exception e) {
+            pending.completeExceptionally(e);
         }
     }
 

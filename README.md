@@ -14,6 +14,8 @@ A shared file is a **rip**. Publishing one does three things:
 
 The desktop client announces its verified files on one WebSocket per tracker. Databases from before the shared seeding database stay on disk. Republishing or downloading with this version adds an entry to the shared database.
 
+After sending an announce, the client reads the tracker's `announceResult` reply. Accepted rips show **Seeding**. Rips in the `missing` list show **Rip missing from tracker** and are retried after a minute. The tracker can accept the remaining rips in the same batch. With an older tracker that sends no reply, the client checks the IDs individually and shows **Announced (unconfirmed)** for the rips it sends.
+
 ## Talking to another peer
 
 Peers do not connect to each other by address. The tracker forwards WebRTC signaling, and the file moves over a WebRTC data channel.

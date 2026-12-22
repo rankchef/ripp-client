@@ -19,11 +19,14 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 final class TrackerSession implements AutoCloseable {
@@ -37,10 +40,11 @@ final class TrackerSession implements AutoCloseable {
     private TrackerSocket socket;
     private PeerConnector connector;
     private PeerAcceptor acceptor;
-    private List<UUID> announced = List.of();
+    private Set<UUID> announced = Set.of();
     private List<UUID> checked = List.of();
     private Instant refreshAt = Instant.MIN;
     private boolean closed;
+    private AnnounceMode announceMode = AnnounceMode.UNKNOWN;
     private volatile List<SeedStatus> statuses = List.of();
 
     TrackerSession(URI address, Rtc rtc) {
@@ -73,6 +77,7 @@ final class TrackerSession implements AutoCloseable {
         connector = outgoing;
         acceptor = incoming;
         refreshAt = Instant.MIN;
+        announceMode = AnnounceMode.UNKNOWN;
         return connector;
     }
 
@@ -137,37 +142,61 @@ final class TrackerSession implements AutoCloseable {
         if (candidates.isEmpty() && socket == null) return;
         connector();
         if (candidates.equals(checked) && Instant.now().isBefore(refreshAt)) {
-            for (var id : candidates) {
-                if (!announced.contains(id)) {
-                    available.remove(id);
-                    messages.put(id, "Rip missing from tracker");
-                }
-            }
-            serving = Map.copyOf(available);
+            applyAnnounce(available, messages);
             return;
         }
-        for (var id : candidates) {
-            if (!client.hasRip(id)) {
-                available.remove(id);
-                messages.put(id, "Rip missing from tracker");
-            }
-        }
-        var ids = available.keySet().stream().sorted().toList();
-        var previous = serving;
         serving = Map.copyOf(available);
         try {
-            socket.announce(ids);
-        } catch (RuntimeException e) {
-            serving = previous;
+            if (announceMode == AnnounceMode.LEGACY) {
+                announced = announceLegacy(candidates);
+            } else {
+                try {
+                    var result = socket.announce(candidates);
+                    announced = Set.copyOf(result.accepted());
+                    announceMode = AnnounceMode.CONFIRMED;
+                } catch (TimeoutException e) {
+                    if (announceMode == AnnounceMode.CONFIRMED) throw e;
+                    // Older trackers send no reply. Use a fresh socket so a late reply cannot
+                    // be mistaken for the result of a later announce on this session.
+                    disconnect();
+                    connector();
+                    serving = Map.copyOf(available);
+                    announced = announceLegacy(candidates);
+                    announceMode = AnnounceMode.LEGACY;
+                }
+            }
+        } catch (Exception e) {
             disconnect();
             throw e;
         }
-        announced = ids;
         checked = candidates;
-        refreshAt = Instant.now().plus(Duration.ofMinutes(ids.size() == candidates.size() ? 30 : 1));
+        refreshAt = Instant.now().plus(Duration.ofMinutes(announced.size() == candidates.size() ? 30 : 1));
+        applyAnnounce(available, messages);
+    }
+
+    private Set<UUID> announceLegacy(List<UUID> candidates) throws Exception {
+        var known = new ArrayList<UUID>();
+        for (var id : candidates) {
+            if (client.hasRip(id)) known.add(id);
+        }
+        socket.announceWithoutResult(known);
+        return Set.copyOf(known);
+    }
+
+    private void applyAnnounce(Map<UUID, StoredRip> available, Map<UUID, String> messages) {
+        available.keySet().removeIf(id -> {
+            if (!announced.contains(id)) {
+                messages.put(id, "Rip missing from tracker");
+                return true;
+            }
+            if (announceMode == AnnounceMode.LEGACY) messages.put(id, "Announced (unconfirmed)");
+            return false;
+        });
+        serving = Map.copyOf(available);
     }
 
     private void disconnect() {
+        serving = Map.of();
         if (socket == null) return;
         socket.close();
         acceptor.close();
@@ -184,6 +213,7 @@ final class TrackerSession implements AutoCloseable {
     }
 
     record SeedStatus(URI tracker, SeedingRipStore.SeededRip rip, String status) {}
+    private enum AnnounceMode { UNKNOWN, CONFIRMED, LEGACY }
     private record Verified(java.nio.file.Path file, long size, int chunkSize,
                             List<mk.ripp.file.model.FileChunkHash> hashes, FileTime modified, Object fileKey) {}
 }
