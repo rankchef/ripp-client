@@ -13,6 +13,7 @@ import mk.ripp.peer.model.RipDataStatus;
 import java.nio.ByteBuffer;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.IntConsumer;
 
 public final class Seeder implements AutoCloseable {
@@ -75,6 +76,25 @@ public final class Seeder implements AutoCloseable {
             count.accept(peers.size());
         }
         peer.close();
+    }
+
+    public void stopRip(UUID ripId) {
+        Set<PeerChannel> stopped = new HashSet<>();
+        synchronized (this) {
+            peers.removeIf(peer -> {
+                if (!ripId.equals(peer.ripId())) return false;
+                stopped.add(peer);
+                return true;
+            });
+            if (!stopped.isEmpty()) count.accept(peers.size());
+        }
+        for (var peer : stopped) {
+            try {
+                peer.close();
+            } catch (RuntimeException e) {
+                System.err.println("Could not close upload for " + ripId + ": " + e.getMessage());
+            }
+        }
     }
 
     @Override

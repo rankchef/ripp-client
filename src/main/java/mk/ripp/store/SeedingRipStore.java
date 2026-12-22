@@ -190,6 +190,16 @@ public final class SeedingRipStore implements AutoCloseable {
         }
     }
 
+    public synchronized boolean remove(UUID id) {
+        try (var statement = connection.prepareStatement("DELETE FROM rips WHERE tracker_host = ? AND id = ?")) {
+            statement.setString(1, trackerHost);
+            statement.setString(2, id.toString());
+            return statement.executeUpdate() != 0;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Could not remove seed " + id, e);
+        }
+    }
+
     @Override
     public synchronized void close() {
         try {

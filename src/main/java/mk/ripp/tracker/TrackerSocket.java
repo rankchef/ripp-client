@@ -27,6 +27,8 @@ import java.util.function.Consumer;
 
 public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
     private static final long ANNOUNCE_TIMEOUT_SECONDS = 5;
+    private static final long CONNECT_TIMEOUT_SECONDS = 10;
+    private static final long SEND_TIMEOUT_SECONDS = 10;
     private final ObjectMapper json = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     private final StringBuilder incoming = new StringBuilder();
@@ -78,11 +80,16 @@ public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
         this.answers = answers;
     }
 
-    public void connect() throws InterruptedException, ExecutionException {
-        http.newWebSocketBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .buildAsync(wsUri, this)
-                .get();
+    public void connect() throws InterruptedException, ExecutionException, TimeoutException {
+        var opening = http.newWebSocketBuilder()
+                .connectTimeout(Duration.ofSeconds(CONNECT_TIMEOUT_SECONDS))
+                .buildAsync(wsUri, this);
+        try {
+            opening.get(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException | TimeoutException e) {
+            opening.cancel(true);
+            throw e;
+        }
     }
 
     @Override
@@ -129,9 +136,18 @@ public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
     }
 
     private synchronized void send(ClientMessage message) {
+        var webSocket = socket;
+        if (webSocket == null || isDisconnected()) throw new IllegalStateException("Tracker WebSocket is closed.");
         try {
             String text = json.writerFor(ClientMessage.class).writeValueAsString(message);
-            socket.sendText(text, true).join();
+            webSocket.sendText(text, true).get(SEND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Tracker send was interrupted.", e);
+        } catch (TimeoutException e) {
+            markDisconnected(e);
+            webSocket.abort();
+            throw new IllegalStateException("Tracker send timed out.", e);
         } catch (Exception e) {
             throw new IllegalStateException("Could not send " + message.getClass().getSimpleName(), e);
         }
@@ -140,6 +156,10 @@ public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
     @Override
     public void onOpen(WebSocket webSocket) {
         socket = webSocket;
+        if (isDisconnected()) {
+            webSocket.abort();
+            return;
+        }
         webSocket.request(1);
     }
 
@@ -162,10 +182,21 @@ public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
                 case "offer" -> onIncomingOffer(message);
                 case "answer" -> onIncomingAnswer(message);
                 case "announceResult" -> onAnnounceResult(message);
+                case "error" -> onTrackerError(message.path("message").asText());
                 default -> System.out.println(text);
             }
         } catch (Exception e) {
-            System.err.println("Could not handle tracker message " + text + ": " + e.getMessage());
+            System.err.println("Could not handle tracker message: " + e.getClass().getSimpleName());
+        }
+    }
+
+    private void onTrackerError(String message) {
+        var pending = pendingAnnounce.get();
+        if (pending != null && "rips is required".equals(message)) {
+            pending.completeExceptionally(new IllegalStateException("Tracker rejected announce: " + message));
+        } else {
+            // Other error replies can belong to an offer or answer sent on this socket.
+            System.err.println("Tracker error: " + message);
         }
     }
 
@@ -175,7 +206,7 @@ public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
         try {
             pending.complete(json.treeToValue(message, AnnounceResult.class));
         } catch (Exception e) {
-            pending.completeExceptionally(e);
+            pending.completeExceptionally(new IllegalStateException("Tracker sent an invalid announce result.", e));
         }
     }
 

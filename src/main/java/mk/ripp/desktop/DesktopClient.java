@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -48,8 +49,11 @@ final class DesktopClient implements AutoCloseable {
     private void tick() {
         if (closing) return;
         try {
-            SeedingRipStore.trackers().forEach(this::refresh);
             startNext();
+            var addresses = new HashSet<>(SeedingRipStore.trackers());
+            // Keep refreshing open trackers so removing the last rip sends an empty announce.
+            addresses.addAll(trackers.keySet());
+            addresses.forEach(this::refresh);
         } catch (RuntimeException e) {
             System.err.println("Could not refresh RIPP: " + e);
         }
@@ -80,6 +84,12 @@ final class DesktopClient implements AutoCloseable {
         return trackers.values().stream().flatMap(tracker -> tracker.statuses().stream())
                 .sorted(Comparator.comparing((TrackerSession.SeedStatus row) -> row.tracker().toString())
                         .thenComparing(row -> row.rip().file().toString())).toList();
+    }
+
+    void removeSeed(URI tracker, UUID id) throws IOException {
+        if (closing) throw new IOException("RIPP is closing.");
+        session(tracker).removeSeed(id);
+        refresh(tracker);
     }
 
     synchronized List<DownloadStatus> downloads() {

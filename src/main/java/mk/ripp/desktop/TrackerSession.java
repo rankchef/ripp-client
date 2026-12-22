@@ -43,6 +43,9 @@ final class TrackerSession implements AutoCloseable {
     private Set<UUID> announced = Set.of();
     private List<UUID> checked = List.of();
     private Instant refreshAt = Instant.MIN;
+    private Instant retryAt = Instant.MIN;
+    private String retryStatus = "Waiting for tracker";
+    private long seedRevision;
     private boolean closed;
     private AnnounceMode announceMode = AnnounceMode.UNKNOWN;
     private volatile List<SeedStatus> statuses = List.of();
@@ -63,7 +66,15 @@ final class TrackerSession implements AutoCloseable {
         if (socket != null && !socket.isDisconnected()) return connector;
         disconnect();
         var next = new TrackerSocket(address);
-        var incoming = new PeerAcceptor(next, rtc, seeder::serve);
+        var incoming = new PeerAcceptor(next, rtc, peer -> {
+            synchronized (seeder) {
+                if (serving.containsKey(peer.ripId())) {
+                    seeder.serve(peer);
+                    return;
+                }
+            }
+            peer.close();
+        });
         var outgoing = new PeerConnector(next, rtc);
         try {
             next.connect();
@@ -87,37 +98,71 @@ final class TrackerSession implements AutoCloseable {
 
     void refresh() {
         List<StoredRip> saved;
-        try (var store = new SeedingRipStore(address)) {
-            saved = store.rips();
+        long revision;
+        synchronized (this) {
+            revision = seedRevision;
+            try (var store = new SeedingRipStore(address)) {
+                saved = store.rips();
+            } catch (RuntimeException e) {
+                statuses = statuses.stream()
+                        .map(row -> new SeedStatus(address, row.rip(), "Could not read saved rips"))
+                        .toList();
+                System.err.println("Could not read seeds for " + address + ": " + e);
+                return;
+            }
         }
         Map<UUID, String> messages = new HashMap<>();
         Map<UUID, StoredRip> available = new HashMap<>();
-        try {
-            for (var rip : saved) {
-                var id = rip.source().id();
-                try {
-                    if (verify(rip)) {
-                        available.put(id, rip);
-                    } else {
-                        messages.put(id, "File changed or missing");
-                    }
-                } catch (IOException e) {
+        for (var rip : saved) {
+            var id = rip.source().id();
+            try {
+                if (verify(rip)) {
+                    available.put(id, rip);
+                } else {
                     messages.put(id, "File changed or missing");
                 }
+            } catch (IOException | RuntimeException e) {
+                messages.put(id, "File changed or unavailable");
             }
-            verified.keySet().retainAll(available.keySet());
-            // Stop serving files that disappeared or changed before contacting the tracker.
+        }
+        verified.keySet().retainAll(available.keySet());
+        synchronized (this) {
+            if (revision != seedRevision || closed) return;
             Map<UUID, StoredRip> stillValid = new HashMap<>(serving);
             stillValid.keySet().retainAll(available.keySet());
             serving = Map.copyOf(stillValid);
-            announce(available, messages);
-        } catch (Exception e) {
-            available.keySet().forEach(id -> messages.putIfAbsent(id, "Waiting for tracker"));
-            System.err.println("Seeding on " + address + ": " + e);
-        } finally {
+            if (!Instant.now().isBefore(retryAt)) {
+                try {
+                    announce(available, messages);
+                    retryAt = Instant.MIN;
+                } catch (Exception e) {
+                    String reason = e instanceof TimeoutException ? "tracker timed out" : DesktopWindow.message(e);
+                    retryStatus = "Will retry: " + reason;
+                    retryAt = Instant.now().plusSeconds(10);
+                    System.err.println("Seeding on " + address + ": " + e);
+                }
+            }
+            if (Instant.now().isBefore(retryAt)) {
+                for (var id : available.keySet()) messages.putIfAbsent(id, retryStatus);
+            }
             statuses = saved.stream().map(rip -> new SeedStatus(address, rip.source(),
                     messages.getOrDefault(rip.source().id(), "Seeding"))).toList();
         }
+    }
+
+    void removeSeed(UUID id) {
+        synchronized (this) {
+            try (var store = new SeedingRipStore(address)) {
+                store.remove(id);
+            }
+            seedRevision++;
+            var remaining = new HashMap<>(serving);
+            remaining.remove(id);
+            serving = Map.copyOf(remaining);
+            statuses = statuses.stream().filter(row -> !row.rip().id().equals(id)).toList();
+            retryAt = Instant.MIN;
+        }
+        seeder.stopRip(id);
     }
 
     private boolean verify(StoredRip rip) throws IOException {

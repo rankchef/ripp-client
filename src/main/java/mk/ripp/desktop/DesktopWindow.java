@@ -94,7 +94,7 @@ public final class DesktopWindow {
                 var seed = seedRows.get(row);
                 copy(new RipUrl(seed.tracker(), seed.rip().id()).value());
             }
-        })));
+        }), button("Remove seed", this::removeSeed)));
         tabs.addTab("Downloads", table(downloads, button("Pause", () -> pauseSelected(true)),
                 button("Resume", () -> pauseSelected(false)), button("Remove from queue", this::removeSelected)));
         frame.add(actions, BorderLayout.NORTH);
@@ -108,7 +108,13 @@ public final class DesktopWindow {
         });
         frame.setSize(960, 460);
         frame.setLocationByPlatform(true);
-        timer = new Timer(700, event -> refresh());
+        timer = new Timer(700, event -> {
+            try {
+                refresh();
+            } catch (RuntimeException e) {
+                status.setText("Could not refresh the view: " + message(e));
+            }
+        });
         timer.start();
     }
 
@@ -245,6 +251,19 @@ public final class DesktopWindow {
         }, ignored -> {});
     }
 
+    private void removeSeed() {
+        int row = seeding.getSelectedRow();
+        if (row < 0) return;
+        var seed = seedRows.get(row);
+        if (JOptionPane.showConfirmDialog(frame,
+                "Stop sharing " + seed.rip().file().getFileName() + "? The file will stay on disk.",
+                "Remove seed", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
+        work("Removing seed…", () -> {
+            client.removeSeed(seed.tracker(), seed.rip().id());
+            return null;
+        }, ignored -> refresh());
+    }
+
     private void close() {
         if (closing) return;
         closing = true;
@@ -335,9 +354,15 @@ public final class DesktopWindow {
         return panel;
     }
 
-    private static JButton button(String label, Runnable action) {
+    private JButton button(String label, Runnable action) {
         var button = new JButton(label);
-        button.addActionListener(event -> action.run());
+        button.addActionListener(event -> {
+            try {
+                action.run();
+            } catch (RuntimeException e) {
+                showError(frame, message(e));
+            }
+        });
         return button;
     }
 
