@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    [switch]$KeepPrevious
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,13 +54,32 @@ if (-not (Test-Path -LiteralPath (Join-Path $sourceImage 'RIPP.exe') -PathType L
     throw 'Extract the full RIPP Windows package before running this installer.'
 }
 
+$protocolPath = 'Software\Classes\ripp'
+$registry = [Microsoft.Win32.Registry]::CurrentUser
+$existing = $registry.OpenSubKey($protocolPath)
+if ($existing) {
+    try {
+        if ($existing.GetValue('RIPP.InstallOwner') -ne 'mk.ripp.windows') {
+            throw 'The ripp: protocol belongs to another application.'
+        }
+    } finally { $existing.Dispose() }
+}
 $null = New-Item -ItemType Directory -Force -Path $installRoot
 $newImage = Join-Path $installRoot ('app-' + [Guid]::NewGuid().ToString('N'))
 Copy-Item -LiteralPath $sourceImage -Destination $newImage -Recurse
 $launcher = Join-Path $newImage 'RIPP.exe'
-Remove-LegacyUrlRegistration
+$protocol = $registry.CreateSubKey($protocolPath)
+try {
+    $protocol.SetValue('', 'URL:RIPP Protocol')
+    $protocol.SetValue('URL Protocol', '')
+    $protocol.SetValue('RIPP.InstallOwner', 'mk.ripp.windows')
+    $protocol.SetValue('RIPP.InstallDirectory', $newImage)
+    $command = $protocol.CreateSubKey('shell\open\command')
+    try { $command.SetValue('', ('"{0}" "%1"' -f $launcher)) }
+    finally { $command.Dispose() }
+} finally { $protocol.Dispose() }
 Get-ChildItem -LiteralPath $installRoot -Directory -Filter 'app-*' |
-    Where-Object { $_.Name -match '^app-[a-f0-9]{32}$' -and $_.FullName -ne $newImage } |
+    Where-Object { !$KeepPrevious -and $_.Name -match '^app-[a-f0-9]{32}$' -and $_.FullName -ne $newImage } |
     ForEach-Object {
         try {
             Remove-RippImage $_.FullName

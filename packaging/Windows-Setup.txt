@@ -5,6 +5,8 @@ in the extracted RIPP-Windows-x64 folder and run:
 
     .\Install-RIPP.ps1
 
+The installer registers Open in RIPP for your Windows account.
+Confirm the tracker and rip URL in Add download before choosing a destination.
 RIPP.exe opens the desktop app and starts sharing your saved rips.
 Use Publish rip to select a file and enter a tracker URL. Copy the resulting
 rip URL and paste it into Add download to queue a download.

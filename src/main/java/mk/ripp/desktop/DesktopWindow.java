@@ -55,22 +55,25 @@ public final class DesktopWindow {
     private List<DesktopClient.DownloadStatus> downloadRows = List.of();
     private boolean closing;
 
-    public static void open() {
+    public static void open(String... args) {
         SwingUtilities.invokeLater(() -> {
             try {
+                if (args.length > 1) throw new IllegalArgumentException("Expected one RIPP link.");
+                var request = args.length == 0 ? null : Handoff.parse(args[0]);
                 var instance = DesktopInstance.open();
                 if (instance == null) {
-                    JOptionPane.showMessageDialog(null, "RIPP is already running.");
+                    if (request == null) JOptionPane.showMessageDialog(null, "RIPP is already running.");
+                    else request.forward();
                     return;
                 }
-                openWindow(instance);
+                openWindow(instance, request);
             } catch (Exception | LinkageError e) {
                 showError(null, message(e));
             }
         });
     }
 
-    private static void openWindow(DesktopInstance instance) throws Exception {
+    private static void openWindow(DesktopInstance instance, Handoff request) throws Exception {
         DesktopClient client;
         try {
             client = new DesktopClient();
@@ -80,6 +83,14 @@ public final class DesktopWindow {
         }
         var window = new DesktopWindow(client, instance);
         window.frame.setVisible(true);
+        if (request != null) window.accept(request);
+    }
+
+    private void accept(Handoff request) {
+        frame.setState(JFrame.NORMAL);
+        frame.toFront();
+        if (request.rip() == null) publish();
+        else addDownload(request.rip().value());
     }
 
     private DesktopWindow(DesktopClient client, DesktopInstance instance) {
@@ -111,7 +122,12 @@ public final class DesktopWindow {
         timer = new Timer(700, event -> {
             try {
                 refresh();
-            } catch (RuntimeException e) {
+                if (!closing
+                        && java.util.Arrays.stream(frame.getOwnedWindows()).noneMatch(java.awt.Window::isShowing)) {
+                    var request = Handoff.poll();
+                    if (request != null) accept(request);
+                }
+            } catch (RuntimeException | java.io.IOException e) {
                 status.setText("Could not refresh the view: " + message(e));
             }
         });
@@ -185,6 +201,10 @@ public final class DesktopWindow {
     }
 
     private void addDownload() {
+        addDownload("");
+    }
+
+    private void addDownload(String initialUrl) {
         var field = new JTextField(58) {
             @Override
             protected void paintComponent(Graphics graphics) {
@@ -195,6 +215,7 @@ public final class DesktopWindow {
                 }
             }
         };
+        field.setText(initialUrl);
         field.getAccessibleContext().setAccessibleDescription("Example: " + RipUrl.EXAMPLE);
         var fields = labeledField("Rip URL", field);
         while (JOptionPane.showConfirmDialog(frame, fields, "Add download", JOptionPane.OK_CANCEL_OPTION)

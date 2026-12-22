@@ -56,6 +56,8 @@ The desktop app keeps partial files in the selected folder, records verified chu
 
 ## Windows x64 package
 
+The installer registers `ripp://seed` and `ripp://download?url=<encoded rip URL>` for your Windows account. The catalogue opens Publish rip or prefills Add download in the desktop app. Verify the tracker before confirming. If you run a portable copy, close it before opening links with the installed version.
+
 On Windows x64 with Maven and a JDK with `jpackage`, run `./packaging/Build-WindowsPackage.ps1` from the client directory. It writes `target/RIPP-Windows-x64.zip` with the Java runtime, SQLite, and Windows WebRTC libraries.
 
 Extract the ZIP and open `RIPP/RIPP.exe`. Keep the full folder together so the launcher can access its bundled Java runtime and libraries. To install a copy, run `./Install-RIPP.ps1` from the extracted package. To upgrade, close RIPP and rerun the installer from the new package. To remove the installed app while keeping transfer data, close RIPP and run `./Install-RIPP.ps1 -Uninstall`.
