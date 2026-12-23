@@ -41,6 +41,8 @@ final class TrackerSession implements AutoCloseable {
     private PeerConnector connector;
     private PeerAcceptor acceptor;
     private Set<UUID> announced = Set.of();
+    private volatile UUID self;
+    private List<UUID> partialIds = List.of();
     private List<UUID> checked = List.of();
     private Instant refreshAt = Instant.MIN;
     private Instant retryAt = Instant.MIN;
@@ -84,6 +86,7 @@ final class TrackerSession implements AutoCloseable {
             outgoing.close();
             throw e;
         }
+        self = null;
         socket = next;
         connector = outgoing;
         acceptor = incoming;
@@ -184,7 +187,8 @@ final class TrackerSession implements AutoCloseable {
 
     private synchronized void announce(Map<UUID, StoredRip> available, Map<UUID, String> messages) throws Exception {
         var candidates = available.keySet().stream().sorted().toList();
-        if (candidates.isEmpty() && socket == null) return;
+        if (candidates.isEmpty() && partialIds.isEmpty() && socket == null) return;
+        if (candidates.isEmpty() && partialIds.isEmpty() && announceMode == AnnounceMode.UNKNOWN) return;
         connector();
         if (candidates.equals(checked) && Instant.now().isBefore(refreshAt)) {
             applyAnnounce(available, messages);
@@ -192,7 +196,15 @@ final class TrackerSession implements AutoCloseable {
         }
         serving = Map.copyOf(available);
         try {
-            if (announceMode == AnnounceMode.LEGACY) {
+            UUID probe = !partialIds.isEmpty() ? partialIds.getFirst()
+                    : candidates.isEmpty() ? null : candidates.getFirst();
+            if (announceMode == AnnounceMode.SWARM || (probe != null && client.supportsSwarm(probe))) {
+                var result = socket.swarm(candidates, partialIds);
+                self = result.peerId();
+                announced = result.accepted().stream().filter(id -> !partialIds.contains(id))
+                        .collect(java.util.stream.Collectors.toUnmodifiableSet());
+                announceMode = AnnounceMode.SWARM;
+            } else if (announceMode == AnnounceMode.LEGACY) {
                 announced = announceLegacy(candidates);
             } else {
                 try {
@@ -258,7 +270,7 @@ final class TrackerSession implements AutoCloseable {
     }
 
     record SeedStatus(URI tracker, SeedingRipStore.SeededRip rip, String status) {}
-    private enum AnnounceMode { UNKNOWN, CONFIRMED, LEGACY }
+    private enum AnnounceMode { UNKNOWN, CONFIRMED, LEGACY, SWARM }
     private record Verified(java.nio.file.Path file, long size, int chunkSize,
                             List<mk.ripp.file.model.FileChunkHash> hashes, FileTime modified, Object fileKey) {}
 }

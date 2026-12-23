@@ -62,6 +62,38 @@ public class TrackerClient implements AutoCloseable {
         return List.of(json.readValue(response.body(), UUID[].class));
     }
 
+    public record Peer(UUID id, boolean complete, int version) {
+        public Peer {
+            if (id == null || version < 1) throw new IllegalArgumentException("Invalid peer");
+        }
+    }
+
+    private volatile Boolean supportsSwarm;
+
+    public boolean supportsSwarm(UUID ripId) throws IOException, InterruptedException {
+        if (Boolean.getBoolean("ripp.disableSwarm")) return false;
+        if (supportsSwarm == null) peers(ripId);
+        return Boolean.TRUE.equals(supportsSwarm);
+    }
+
+    public List<Peer> peers(UUID id) throws IOException, InterruptedException {
+        if (!Boolean.getBoolean("ripp.disableSwarm") && !Boolean.FALSE.equals(supportsSwarm)) {
+            var response = get("rips/" + id + "/peers");
+            if (response.statusCode() == 200) {
+                var peers = List.of(json.readValue(response.body(), Peer[].class));
+                supportsSwarm = true;
+                return peers;
+            }
+            if (response.statusCode() != 404 && response.statusCode() != 405) {
+                throw new IOException("Peer discovery failed: HTTP " + response.statusCode());
+            }
+        }
+        var complete = seeders(id);
+        // A 404 for both endpoints means a missing rip, not a legacy tracker.
+        supportsSwarm = false;
+        return complete.stream().map(peer -> new Peer(peer, true, 1)).toList();
+    }
+
     private HttpResponse<byte[]> get(String path) throws IOException, InterruptedException {
         HttpRequest request = HttpRequest.newBuilder(endpoint(path)).timeout(TIMEOUT).GET().build();
         var pending = http.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());

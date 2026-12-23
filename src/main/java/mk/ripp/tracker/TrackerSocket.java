@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import mk.ripp.tracker.model.Announce;
+import mk.ripp.tracker.model.Swarm;
 import mk.ripp.tracker.model.AnnounceResult;
 import mk.ripp.tracker.model.ClientMessage;
 import mk.ripp.tracker.model.IncomingAnswer;
@@ -107,14 +108,27 @@ public class TrackerSocket implements WebSocket.Listener, AutoCloseable {
 
     public AnnounceResult announce(List<UUID> rips)
             throws InterruptedException, ExecutionException, TimeoutException {
-        var requested = List.copyOf(rips);
+        return announce(new Announce(rips), List.copyOf(rips));
+    }
+
+    public AnnounceResult swarm(List<UUID> complete, List<UUID> partial)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        var requested = new java.util.ArrayList<>(complete);
+        requested.addAll(partial);
+        var result = announce(new Swarm(complete, partial), requested);
+        if (result.peerId() == null) throw new IllegalStateException("Missing tracker peer ID");
+        return result;
+    }
+
+    private AnnounceResult announce(ClientMessage message, List<UUID> requested)
+            throws InterruptedException, ExecutionException, TimeoutException {
         var pending = new CompletableFuture<AnnounceResult>();
         if (!pendingAnnounce.compareAndSet(null, pending)) {
             throw new IllegalStateException("An announce is already pending.");
         }
         try {
             if (isDisconnected()) throw new IllegalStateException("Tracker WebSocket is closed.");
-            send(new Announce(requested));
+            send(message);
             var result = pending.get(ANNOUNCE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             result.checkAgainst(requested);
             return result;

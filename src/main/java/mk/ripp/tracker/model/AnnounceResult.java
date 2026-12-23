@@ -5,7 +5,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
-public record AnnounceResult(List<UUID> accepted, List<UUID> missing) {
+public record AnnounceResult(UUID peerId, List<UUID> accepted, List<UUID> missing) {
     public AnnounceResult {
         accepted = List.copyOf(accepted);
         missing = List.copyOf(missing);
