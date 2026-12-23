@@ -18,6 +18,14 @@ Select a file in **Seeding** and choose **Remove seed** to stop uploading that r
 
 After sending an announce, the client reads the tracker's `announceResult` reply. Accepted rips show **Seeding**. Rips in the `missing` list show **Rip missing from tracker** and are retried after a minute. The tracker can accept the remaining rips in the same batch. With an older tracker that sends no reply, the client checks the IDs individually and shows **Announced (unconfirmed)** for the rips it sends.
 
+## Downloading and sharing verified chunks
+
+A download can also upload its verified chunks while it is running. Pause the job to stop partial sharing. The desktop status shows when verified chunks are shared. Resume rechecks the saved ranges before advertising them. Completion moves the partial file and registers the final path for normal seeding.
+
+On a swarm-capable tracker the client discovers up to four simultaneous sources through `GET /rips/{id}/peers`. It selects rare chunks first, randomizes ties and reserves each chunk once. Upgraded channels use the `ripp/2` protocol, exchange availability and allow two outstanding requests. Older channels use one request at a time. The coordinator budgets 8 MiB for requested payloads and rejects individual chunks above that limit. After 45 seconds without progress, the desktop queue retains verified data and retries later.
+
+To disable partial sharing and use only complete sources, restart the client with the JVM option `-Dripp.disableSwarm=true`. This also works against a tracker running the new protocol. Older trackers automatically use complete-source discovery.
+
 ## Talking to another peer
 
 Peers do not connect to each other by address. The tracker forwards WebRTC signaling, and the file moves over a WebRTC data channel.
@@ -44,7 +52,7 @@ The client is a Java 24 Maven project. It uses Jackson for JSON, SQLite for the 
 
 Run `mk.ripp.Main` with no arguments to open the desktop app. It verifies saved files and starts seeding them on their original trackers. Missing or changed files are shown in the **Seeding** tab. The app reconnects and refreshes announcements while it is open.
 
-Choose **Publish rip** to pick a file and enter the tracker URL. You can set the chunk size to any whole number of bytes from 1 to 262,111. The tracker receives the filename, size and chunk metadata. Each chunk fits in one data-channel message when the peer advertises a large enough receive limit. RIPP splits responses for older, larger chunks or peers with a smaller receive limit.
+Choose **Publish rip** to pick a file and enter the tracker URL. You can set the chunk size to any whole number of bytes from 1 to 262,111. The tracker receives the filename, size and chunk metadata. RIPP splits responses as needed to fit the negotiated message limit, including the nine additional bytes for request identification on upgraded channels.
 
 Enter a **Rip name** when publishing to give the rip a title on the tracker. The field is optional and accepts up to 120 characters. Downloads use the original filename by default.
 

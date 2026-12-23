@@ -66,6 +66,7 @@ public final class RipDataCodec {
         }
         byte[] data = response.data() == null ? new byte[0] : response.data();
         int count = Math.max(1, Math.ceilDiv(data.length, payloadLimit));
+        if (count > 65536) throw new IllegalArgumentException("Too many frames");
         List<ByteBuffer> frames = new ArrayList<>(count);
         for (int index = 0; index < count; index++) {
             int offset = index * payloadLimit;

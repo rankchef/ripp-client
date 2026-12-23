@@ -72,7 +72,16 @@ public class TrackerClient implements AutoCloseable {
 
     public boolean supportsSwarm(UUID ripId) throws IOException, InterruptedException {
         if (Boolean.getBoolean("ripp.disableSwarm")) return false;
-        if (supportsSwarm == null) peers(ripId);
+        if (supportsSwarm == null) {
+            try {
+                peers(ripId);
+            } catch (IOException e) {
+                // An old local seed may have vanished from a reset tracker. Let the
+                // normal announcement handle missing IDs without caching a downgrade.
+                if (!hasRip(ripId)) return false;
+                throw e;
+            }
+        }
         return Boolean.TRUE.equals(supportsSwarm);
     }
 

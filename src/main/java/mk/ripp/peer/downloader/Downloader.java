@@ -60,7 +60,7 @@ public final class Downloader {
                     }
                     if (reply == null) continue;
                     checkCancelled(cancelled);
-                    boolean ok = writer.write(reply.response());
+                    boolean ok = writer.write(download, reply.response());
                     scheduler.finish(reply.ticket(), ok);
                     if (!ok) {
                         if (TRACE) System.out.println("RETRY " + reply.ticket().sequence());
@@ -145,7 +145,7 @@ public final class Downloader {
                 if (links.stream().noneMatch(link -> link.source.complete())) {
                     int first = 0;
                     while (first < candidates.size() && !candidates.get(first).complete()) first++;
-                    if (first < candidates.size()) Collections.swap(candidates, 0, first);
+                    if (first < candidates.size()) candidates.addFirst(candidates.remove(first));
                 }
                 for (var p : candidates) {
                     if (links.size() == MAX_PEERS) {
@@ -158,13 +158,12 @@ public final class Downloader {
                     links.add(new DownloadLink(p, connection, total));
                 }
                 links.sort(Comparator.comparing(l -> l.source.complete()));
-                interval = Math.min(interval * 2, 5 * SECOND);
             } catch (InterruptedException e) {
                 throw e;
             } catch (Exception e) {
                 error = e;
-                interval = Math.min(interval * 2, 5 * SECOND);
             } finally {
+                interval = Math.min(interval * 2, 5 * SECOND);
                 lookup = null;
                 nextLookup = now + interval;
             }

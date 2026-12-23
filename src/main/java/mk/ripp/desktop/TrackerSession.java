@@ -113,6 +113,7 @@ final class TrackerSession implements AutoCloseable {
 
     synchronized void share(PartialSource source) {
         if (closed || partial != null || serving.containsKey(source.id())) return;
+        seedRevision++;
         partial = source;
         partialIds = List.of(source.id());
         updateSharing();
@@ -122,6 +123,7 @@ final class TrackerSession implements AutoCloseable {
         try {
             synchronized (this) {
                 if (partial != source) return;
+                seedRevision++;
                 partial = null;
                 partialIds = List.of();
                 updateSharing();
@@ -236,8 +238,8 @@ final class TrackerSession implements AutoCloseable {
 
     private synchronized void announce(Map<UUID, StoredRip> available, Map<UUID, String> messages) throws Exception {
         var candidates = available.keySet().stream().sorted().toList();
-        if (candidates.isEmpty() && partialIds.isEmpty() && socket == null) return;
-        if (candidates.isEmpty() && partialIds.isEmpty() && announceMode == AnnounceMode.UNKNOWN) return;
+        if (candidates.isEmpty() && partialIds.isEmpty()
+                && (socket == null || announceMode == AnnounceMode.UNKNOWN)) return;
         connector();
         if (candidates.equals(checked) && Instant.now().isBefore(refreshAt)) {
             applyAnnounce(available, messages);

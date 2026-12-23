@@ -29,7 +29,7 @@ final class DownloadLink implements RTCDataChannelObserver, AutoCloseable {
     private final ArrayBlockingQueue<ByteBuffer> inbox = new ArrayBlockingQueue<>(256);
     private final AtomicInteger queued = new AtomicInteger();
     private volatile boolean failed;
-    private PeerChannel peer;
+    private volatile PeerChannel peer;
     private long opened;
 
     DownloadLink(Peer source, CompletableFuture<PeerChannel> opening, int total) {

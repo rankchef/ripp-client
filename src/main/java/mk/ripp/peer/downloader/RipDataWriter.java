@@ -21,12 +21,10 @@ public final class RipDataWriter {
     }
 
     /** Write an OK chunk into the destination file and mark that sequence done. */
-    public boolean write(RipDataResponse response) {
-        if (response.status() != RipDataStatus.OK) {
+    public boolean write(DownloadingRipStore.Download download, RipDataResponse response) {
+        if (!download.id().equals(response.ripId()) || response.status() != RipDataStatus.OK) {
             return false;
         }
-        DownloadingRipStore.Download download = downloads.find(response.ripId())
-                .orElseThrow(() -> new IllegalStateException("No download " + response.ripId()));
         FileMetadata metadata = download.metadata();
         int sequence = response.sequence();
         if (sequence >= metadata.getTotalChunks()) {
@@ -43,7 +41,11 @@ public final class RipDataWriter {
             return false;
         }
         writeAt(download, sequence, data);
-        downloads.markCompleted(response.ripId(), sequence);
+        // Only the coordinator owns this bitmap. Avoid reloading every hash for every chunk.
+        var completed = (BitSet) download.completed().clone();
+        completed.set(sequence);
+        downloads.saveCompleted(download.id(), completed, metadata.getTotalChunks());
+        download.completed().set(sequence);
         return true;
     }
 
