@@ -62,6 +62,10 @@ public final class Seeder implements AutoCloseable {
                             : new RipDataResponse(request.ripId(), request.sequence(), RipDataStatus.NOT_FOUND, null);
                     for (ByteBuffer frame : RipDataCodec.encodeResponse(response, messageLimit)) {
                         channel.send(new RTCDataChannelBuffer(frame, true));
+                        if (Boolean.getBoolean("ripp.transferTrace")) {
+                            System.out.println("SENT " + peer.peerId() + " " + request.sequence() + " "
+                                    + (frame.limit() - mk.ripp.config.TransferLimits.RESPONSE_HEADER_BYTES));
+                        }
                     }
                 } catch (Exception e) {
                     System.err.println("Seeder: could not serve " + peer.peerId() + ": " + e.getMessage());

@@ -87,7 +87,12 @@ public final class Downloader {
         var download = fresh(ripId);
         int completed = download.completed().cardinality();
         boolean advanced = false;
-        for (int sequence : download.missing()) {
+        var scheduler = new ChunkScheduler(download.metadata().getTotalChunks(), download.completed(),
+                java.util.concurrent.ThreadLocalRandom.current());
+        var all = new java.util.BitSet();
+        all.set(0, download.metadata().getTotalChunks());
+        for (ChunkScheduler.Ticket ticket; (ticket = scheduler.reserve(all)) != null;) {
+            int sequence = ticket.sequence();
             checkCancelled(cancelled);
             RipDataResponse response = request(peer, new RipDataRequest(ripId, sequence), cancelled);
             if (response.status() != RipDataStatus.OK || !response.ripId().equals(ripId) || response.sequence() != sequence) {
@@ -96,6 +101,7 @@ public final class Downloader {
             if (!writer.write(response)) {
                 return advanced;
             }
+            scheduler.finish(ticket, true);
             advanced = true;
             progress.accept(++completed);
         }

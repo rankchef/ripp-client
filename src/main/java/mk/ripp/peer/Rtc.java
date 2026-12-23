@@ -83,6 +83,7 @@ public final class Rtc implements AutoCloseable {
 
     private static RTCConfiguration config() {
         RTCConfiguration config = new RTCConfiguration();
+        if (Boolean.getBoolean("ripp.hostOnly")) return config;
         RTCIceServer stun = new RTCIceServer();
         stun.urls.add("stun:stun.l.google.com:19302");
         config.iceServers.add(stun);
