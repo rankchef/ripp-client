@@ -1,179 +1,195 @@
 package mk.ripp.peer.downloader;
 
-import dev.onvoid.webrtc.RTCDataChannel;
-import dev.onvoid.webrtc.RTCDataChannelBuffer;
-import dev.onvoid.webrtc.RTCDataChannelObserver;
-import dev.onvoid.webrtc.RTCDataChannelState;
-import mk.ripp.peer.PeerChannel;
-import mk.ripp.peer.RipDataCodec;
-import mk.ripp.peer.model.RipDataRequest;
-import mk.ripp.peer.model.RipDataResponse;
-import mk.ripp.peer.model.RipDataStatus;
 import mk.ripp.store.DownloadingRipStore;
 import mk.ripp.tracker.TrackerClient;
+import mk.ripp.tracker.TrackerClient.Peer;
 
-import java.util.List;
-import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
-import java.util.concurrent.CancellationException;
-import java.util.function.BooleanSupplier;
-import java.util.function.IntConsumer;
+import java.io.IOException;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.locks.LockSupport;
+import java.util.function.*;
 
+/** Single coordinator for all sources of one rip. Network callbacks never write the file. */
 public final class Downloader {
-    private static final long REQUEST_TIMEOUT_SECONDS = 30;
+    private static final int MAX_PEERS = 4;
+    private static final int BYTE_BUDGET = 8 * 1024 * 1024;
+    private static final boolean TRACE = Boolean.getBoolean("ripp.transferTrace");
+    private static final long SECOND = TimeUnit.SECONDS.toNanos(1);
+
+    @FunctionalInterface
+    public interface Connections {
+        PeerConnector current() throws Exception;
+    }
 
     private final TrackerClient tracker;
-    private final PeerConnector peers;
-    private final DownloadingRipStore downloads;
+    private final Connections connections;
+    private final Supplier<UUID> self;
     private final RipDataWriter writer;
 
-    public Downloader(TrackerClient tracker, PeerConnector peers, DownloadingRipStore downloads) {
+    public Downloader(TrackerClient tracker, Connections connections, Supplier<UUID> self, DownloadingRipStore downloads) {
         this.tracker = tracker;
-        this.peers = peers;
-        this.downloads = downloads;
+        this.connections = connections;
+        this.self = self;
         this.writer = new RipDataWriter(downloads);
     }
 
     public void transfer(DownloadingRipStore.Download download, IntConsumer progress,
                          BooleanSupplier cancelled, IntConsumer verified) throws Exception {
-        UUID ripId = download.id();
-        checkCancelled(cancelled);
-        progress.accept(download.completed().cardinality());
-        if (download.done()) {
-            return;
-        }
-
-        List<UUID> seeders = tracker.seeders(ripId);
-        checkCancelled(cancelled);
-        if (seeders.isEmpty()) {
-            throw new IllegalStateException("No seeders for rip " + ripId);
-        }
-
-        int index = 0;
-        int failures = 0;
-        while (!fresh(ripId).done()) {
-            checkCancelled(cancelled);
-            UUID seederId = seeders.get(index % seeders.size());
-            boolean advanced;
-            try {
-                PeerChannel peer = connect(seederId, ripId, cancelled);
-                try {
-                    advanced = pull(peer, ripId, progress, cancelled, verified);
-                } finally {
-                    peer.close();
-                }
-            } catch (CancellationException | InterruptedException e) {
-                throw e;
-            } catch (Exception e) {
-                checkCancelled(cancelled);
-                index++;
-                failures++;
-                if (failures >= seeders.size()) {
-                    throw new IllegalStateException("All seeders failed for rip " + ripId, e);
-                }
-                continue;
-            }
-            failures = advanced ? 0 : failures + 1;
-            if (failures >= seeders.size()) {
-                throw new IllegalStateException("All seeders failed for rip " + ripId);
-            }
-            index++;
-        }
-    }
-
-    private boolean pull(PeerChannel peer, UUID ripId, IntConsumer progress, BooleanSupplier cancelled, IntConsumer verified) throws Exception {
-        var download = fresh(ripId);
+        int total = download.metadata().getTotalChunks();
         int completed = download.completed().cardinality();
-        boolean advanced = false;
-        var scheduler = new ChunkScheduler(download.metadata().getTotalChunks(), download.completed(),
-                java.util.concurrent.ThreadLocalRandom.current());
-        var all = new java.util.BitSet();
-        all.set(0, download.metadata().getTotalChunks());
-        for (ChunkScheduler.Ticket ticket; (ticket = scheduler.reserve(all)) != null;) {
-            int sequence = ticket.sequence();
-            checkCancelled(cancelled);
-            RipDataResponse response = request(peer, new RipDataRequest(ripId, sequence), cancelled);
-            if (response.status() != RipDataStatus.OK || !response.ripId().equals(ripId) || response.sequence() != sequence) {
-                return advanced;
+        int size = download.metadata().getChunkSize();
+        progress.accept(completed);
+        if (completed == total) return;
+        if (size > BYTE_BUDGET) throw new IOException("Chunk exceeds transfer memory limit");
+        var scheduler = new ChunkScheduler(total, download.completed(), ThreadLocalRandom.current());
+        long advanced = System.nanoTime();
+        try (var pool = new Pool(download.id(), total, scheduler)) {
+            while (completed < total) {
+                checkCancelled(cancelled);
+                pool.refresh();
+                // Drain each peer once per turn so slow sources cannot block the others.
+                for (var link : List.copyOf(pool.links)) {
+                    DownloadLink.Reply reply;
+                    try {
+                        link.check();
+                        reply = link.poll();
+                    } catch (Exception e) {
+                        pool.fail(link, e);
+                        continue;
+                    }
+                    if (reply == null) continue;
+                    checkCancelled(cancelled);
+                    boolean ok = writer.write(reply.response());
+                    scheduler.finish(reply.ticket(), ok);
+                    if (!ok) {
+                        if (TRACE) System.out.println("RETRY " + reply.ticket().sequence());
+                        pool.fail(link, new IOException("Chunk failed verification"));
+                        continue;
+                    }
+                    advanced = System.nanoTime();
+                    verified.accept(reply.ticket().sequence());
+                    if (TRACE) System.out.println("VERIFIED " + link.source.id() + " " + reply.ticket().sequence());
+                    progress.accept(++completed);
+                }
+                if (completed == total) break;
+                if (System.nanoTime() - advanced > 45 * SECOND) {
+                    throw new IOException("No progress from peers for 45 seconds. Saved chunks will be reused.", pool.error);
+                }
+                for (var link : List.copyOf(pool.links)) {
+                    while (link.hasCapacity() && scheduler.outstanding() < BYTE_BUDGET / size) {
+                        var others = pool.links.stream().filter(p -> p != link && p.bits() != null)
+                                .map(DownloadLink::bits).toList();
+                        var ticket = scheduler.reserve(link.bits(), others);
+                        if (ticket == null) break;
+                        try {
+                            link.request(ticket, size);
+                            if (TRACE) System.out.println("OUTSTANDING " + scheduler.outstanding());
+                        } catch (Exception e) {
+                            scheduler.finish(ticket, false);
+                            pool.fail(link, e);
+                            break;
+                        }
+                    }
+                }
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(50));
+                if (Thread.interrupted()) throw new InterruptedException();
             }
-            if (!writer.write(response)) {
-                return advanced;
-            }
-            scheduler.finish(ticket, true);
-            verified.accept(sequence);
-            advanced = true;
-            progress.accept(++completed);
         }
-        return true;
     }
 
     private static void checkCancelled(BooleanSupplier cancelled) {
-        if (cancelled.getAsBoolean()) {
-            throw new CancellationException("Download interrupted.");
-        }
+        if (cancelled.getAsBoolean()) throw new CancellationException("Download interrupted.");
     }
 
-    private PeerChannel connect(UUID seederId, UUID ripId, BooleanSupplier cancelled) throws Exception {
-        var connection = peers.connect(seederId, ripId);
-        try {
-            return await(connection, cancelled);
-        } catch (CancellationException | InterruptedException e) {
-            if (!connection.cancel(false)) connection.thenAccept(PeerChannel::close);
-            throw e;
+    private final class Pool implements AutoCloseable {
+        final UUID rip;
+        final int total;
+        final ChunkScheduler scheduler;
+        final List<DownloadLink> links = new ArrayList<>();
+        final Map<UUID, Long> cooldown = new HashMap<>();
+        final ExecutorService discovery = Executors.newVirtualThreadPerTaskExecutor();
+        Future<List<Peer>> lookup;
+        long nextLookup = System.nanoTime();
+        long interval = SECOND / 2;
+        Exception error;
+
+        Pool(UUID rip, int total, ChunkScheduler scheduler) {
+            this.rip = rip;
+            this.total = total;
+            this.scheduler = scheduler;
         }
-    }
 
-    private static <T> T await(CompletableFuture<T> future, BooleanSupplier cancelled) throws Exception {
-        while (true) {
-            checkCancelled(cancelled);
-            try {
-                return future.get(250, TimeUnit.MILLISECONDS);
-            } catch (TimeoutException ignored) {
-                // Check for pause or shutdown while the connection or response is pending.
-            }
-        }
-    }
-
-    private RipDataResponse request(PeerChannel peer, RipDataRequest request, BooleanSupplier cancelled) throws Exception {
-        CompletableFuture<RipDataResponse> reply = new CompletableFuture<>();
-        RipDataCodec.Assembler frames = new RipDataCodec.Assembler(fresh(request.ripId()).metadata().getChunkSize());
-        RTCDataChannel channel = peer.channel();
-        channel.registerObserver(new RTCDataChannelObserver() {
-            @Override
-            public void onBufferedAmountChange(long previousAmount) {
-            }
-
-            @Override
-            public void onStateChange() {
-                if (!reply.isDone() && channel.getState() == RTCDataChannelState.CLOSED) {
-                    reply.completeExceptionally(new IllegalStateException("Channel closed"));
-                }
-            }
-
-            @Override
-            public void onMessage(RTCDataChannelBuffer buffer) {
-                try {
-                    RipDataResponse response = frames.add(buffer.data);
-                    if (response != null) {
-                        reply.complete(response);
+        void refresh() throws InterruptedException {
+            long now = System.nanoTime();
+            if (lookup == null && now - nextLookup >= 0) {
+                Thread owner = Thread.currentThread();
+                lookup = discovery.submit(() -> {
+                    try {
+                        return tracker.peers(rip);
+                    } finally {
+                        LockSupport.unpark(owner);
                     }
-                } catch (RuntimeException e) {
-                    reply.completeExceptionally(e);
-                }
+                });
             }
-        });
-        try {
-            channel.send(new RTCDataChannelBuffer(RipDataCodec.encodeRequest(request), true));
-            return await(reply.orTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS), cancelled);
-        } finally {
-            reply.cancel(false);
-            channel.unregisterObserver();
+            if (lookup == null || !lookup.isDone()) return;
+            try {
+                var candidates = new ArrayList<>(lookup.get());
+                cooldown.values().removeIf(until -> now - until >= 0);
+                candidates.removeIf(p -> p.id().equals(self.get()) || cooldown.containsKey(p.id())
+                        || (!p.complete() && p.version() != 2)
+                        || links.stream().anyMatch(link -> link.source.id().equals(p.id())));
+                Collections.shuffle(candidates);
+                // Retain a complete source when possible, then fill the pool with partial sources first.
+                candidates.sort(Comparator.comparing(Peer::complete));
+                if (links.stream().noneMatch(link -> link.source.complete())) {
+                    int first = 0;
+                    while (first < candidates.size() && !candidates.get(first).complete()) first++;
+                    if (first < candidates.size()) Collections.swap(candidates, 0, first);
+                }
+                for (var p : candidates) {
+                    if (links.size() == MAX_PEERS) {
+                        var replace = links.stream().filter(DownloadLink::idle)
+                                .filter(l -> l.bits() != null && !scheduler.useful(l.bits())).findFirst();
+                        if (replace.isEmpty()) break;
+                        drop(replace.get());
+                    }
+                    var connection = connections.current().connect(p.id(), rip, p.version() == 2);
+                    links.add(new DownloadLink(p, connection, total));
+                }
+                links.sort(Comparator.comparing(l -> l.source.complete()));
+                interval = Math.min(interval * 2, 5 * SECOND);
+            } catch (InterruptedException e) {
+                throw e;
+            } catch (Exception e) {
+                error = e;
+                interval = Math.min(interval * 2, 5 * SECOND);
+            } finally {
+                lookup = null;
+                nextLookup = now + interval;
+            }
         }
-    }
 
-    private DownloadingRipStore.Download fresh(UUID ripId) {
-        return downloads.find(ripId).orElseThrow(() -> new IllegalStateException("No download " + ripId));
+        void fail(DownloadLink link, Exception cause) {
+            error = cause;
+            if (TRACE) System.err.println("Peer failed " + link.source.id() + " " + cause);
+            link.release(scheduler);
+            drop(link);
+            interval = SECOND / 2;
+            nextLookup = System.nanoTime();
+        }
+
+        void drop(DownloadLink link) {
+            links.remove(link);
+            cooldown.put(link.source.id(), System.nanoTime() + 3 * SECOND);
+            link.close();
+        }
+
+        @Override public void close() {
+            if (lookup != null) lookup.cancel(true);
+            discovery.shutdownNow();
+            links.forEach(DownloadLink::close);
+            discovery.close();
+        }
     }
 }

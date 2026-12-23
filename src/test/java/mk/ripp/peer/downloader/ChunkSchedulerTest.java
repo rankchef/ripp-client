@@ -6,6 +6,15 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ChunkSchedulerTest {
+    @Test void chooseRarestEligibleBeforeCommon() {
+        var all = BitSet.valueOf(new long[]{15});
+        var s = new ChunkScheduler(4, new BitSet(), new Random(42));
+        var others = java.util.List.of(BitSet.valueOf(new long[]{11}), BitSet.valueOf(new long[]{3}));
+        assertEquals(2, s.reserve(all, others).sequence());
+        assertEquals(3, s.reserve(all, others).sequence());
+        assertNull(s.reserve(BitSet.valueOf(new long[]{12}), others));
+    }
+
     @Test void randomOrderAndReservationOwnership() {
         var all = new BitSet();
         all.set(0, 20);

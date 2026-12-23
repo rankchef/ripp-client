@@ -99,7 +99,7 @@ final class DesktopDownload {
                 var partial = session.client().supportsSwarm(ripId) ? new PartialSource(download) : null;
                 try {
                     if (partial != null && !download.completed().isEmpty()) session.share(partial);
-                    new Downloader(session.client(), session.connector(), downloads)
+                    new Downloader(session.client(), session::connector, session::self, downloads)
                             .transfer(download, progress, cancelled, sequence -> {
                                 if (partial != null) {
                                     partial.verified(sequence);

@@ -102,6 +102,10 @@ final class TrackerSession implements AutoCloseable {
         return connector;
     }
 
+    UUID self() {
+        return self;
+    }
+
     boolean sharing(UUID id) {
         var active = partial;
         return active != null && active.id().equals(id);
