@@ -202,7 +202,10 @@ final class DesktopClient implements AutoCloseable {
     }
 
     private synchronized void progress(Transfer job, int count, int total) {
-        if (!job.stopRequested) job.status = count + " / " + total + " chunks";
+        if (job.stopRequested) return;
+        var session = trackers.get(job.job.key().tracker());
+        boolean sharing = session != null && session.sharing(job.job.key().id());
+        job.status = count + " / " + total + " chunks" + (sharing ? " (sharing verified chunks)" : "");
     }
 
     @Override

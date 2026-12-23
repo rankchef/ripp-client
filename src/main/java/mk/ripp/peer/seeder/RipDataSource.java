@@ -13,10 +13,16 @@ import java.util.function.Function;
 
 public final class RipDataSource {
     private final Function<UUID, Optional<SeedingRipStore.StoredRip>> find;
+    private final java.util.function.IntPredicate available;
     private final FileSplitter files = new FileSplitter();
 
     public RipDataSource(Function<UUID, Optional<SeedingRipStore.StoredRip>> find) {
+        this(find, ignored -> true);
+    }
+
+    RipDataSource(Function<UUID, Optional<SeedingRipStore.StoredRip>> find, java.util.function.IntPredicate available) {
         this.find = find;
+        this.available = available;
     }
 
     // A desktop window shares only the selected file, even if other rips are saved locally.
@@ -29,7 +35,7 @@ public final class RipDataSource {
             throw new IllegalArgumentException("sequence must be >= 0");
         }
         var rip = find.apply(ripId);
-        if (rip.isEmpty() || sequence >= rip.get().metadata().getTotalChunks()) {
+        if (rip.isEmpty() || sequence >= rip.get().metadata().getTotalChunks() || !available.test(sequence)) {
             return new RipDataResponse(ripId, sequence, RipDataStatus.NOT_FOUND, null);
         }
         try {

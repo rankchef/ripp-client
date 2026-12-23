@@ -1,25 +1,25 @@
 package mk.ripp.peer.seeder;
 
-import dev.onvoid.webrtc.RTCDataChannel;
-import dev.onvoid.webrtc.RTCDataChannelBuffer;
-import dev.onvoid.webrtc.RTCDataChannelObserver;
-import dev.onvoid.webrtc.RTCDataChannelState;
+import dev.onvoid.webrtc.*;
+import mk.ripp.config.TransferLimits;
 import mk.ripp.peer.PeerChannel;
 import mk.ripp.peer.RipDataCodec;
-import mk.ripp.peer.model.RipDataRequest;
-import mk.ripp.peer.model.RipDataResponse;
-import mk.ripp.peer.model.RipDataStatus;
+import mk.ripp.peer.SwarmCodec;
+import mk.ripp.peer.model.*;
 
 import java.nio.ByteBuffer;
-import java.util.HashSet;
-import java.util.Set;
-import java.util.UUID;
+import java.util.*;
+import java.util.concurrent.*;
 import java.util.function.IntConsumer;
 
 public final class Seeder implements AutoCloseable {
+    private static final boolean TRACE = Boolean.getBoolean("ripp.transferTrace");
+    private static final int MAX_PEERS = 64;
+    private static final Semaphore READS = new Semaphore(4, true);
     private final RipDataSource data;
-    private final Set<PeerChannel> peers = new HashSet<>();
+    private final Set<Upload> peers = new HashSet<>();
     private final IntConsumer count;
+    private final PartialSource partial;
     private boolean closed;
 
     public Seeder(RipDataSource data) {
@@ -27,88 +27,186 @@ public final class Seeder implements AutoCloseable {
     }
 
     public Seeder(RipDataSource data, IntConsumer count) {
+        this(data, count, null);
+    }
+
+    Seeder(RipDataSource data, IntConsumer count, PartialSource partial) {
         this.data = data;
         this.count = count;
+        this.partial = partial;
     }
 
     public synchronized void serve(PeerChannel peer) {
-        if (closed) {
-            peer.close();
+        boolean swarm = SwarmCodec.PROTOCOL.equals(peer.channel().getProtocol());
+        if (closed || peers.size() >= MAX_PEERS || (partial != null && !swarm)) {
+            Thread.startVirtualThread(peer::close);
             return;
         }
-        peers.add(peer);
+        var upload = new Upload(peer, swarm);
+        peers.add(upload);
         count.accept(peers.size());
-        RTCDataChannel channel = peer.channel();
-        var remote = peer.connection().getRemoteDescription();
-        int messageLimit = RipDataCodec.maxSendMessageBytes(remote == null ? null : remote.sdp);
-        channel.registerObserver(new RTCDataChannelObserver() {
-            @Override
-            public void onBufferedAmountChange(long previousAmount) {
-            }
-
-            @Override
-            public void onStateChange() {
-                if (channel.getState() == RTCDataChannelState.CLOSED) {
-                    disconnect(peer);
-                }
-            }
-
-            @Override
-            public void onMessage(RTCDataChannelBuffer buffer) {
-                try {
-                    RipDataRequest request = RipDataCodec.decodeRequest(buffer.data);
-                    RipDataResponse response = request.ripId().equals(peer.ripId())
-                            ? data.read(request.ripId(), request.sequence())
-                            : new RipDataResponse(request.ripId(), request.sequence(), RipDataStatus.NOT_FOUND, null);
-                    for (ByteBuffer frame : RipDataCodec.encodeResponse(response, messageLimit)) {
-                        channel.send(new RTCDataChannelBuffer(frame, true));
-                        if (Boolean.getBoolean("ripp.transferTrace")) {
-                            System.out.println("SENT " + peer.peerId() + " " + request.sequence() + " "
-                                    + (frame.limit() - mk.ripp.config.TransferLimits.RESPONSE_HEADER_BYTES));
-                        }
-                    }
-                } catch (Exception e) {
-                    System.err.println("Seeder: could not serve " + peer.peerId() + ": " + e.getMessage());
-                }
-            }
-        });
+        peer.channel().registerObserver(upload);
+        upload.worker.start();
     }
 
-    private void disconnect(PeerChannel peer) {
-        synchronized (this) {
-            if (!peers.remove(peer)) return;
-            count.accept(peers.size());
-        }
-        peer.close();
+    synchronized void have(int sequence) {
+        for (var peer : peers) peer.notifyHave(sequence);
     }
 
     public void stopRip(UUID ripId) {
-        Set<PeerChannel> stopped = new HashSet<>();
+        stop(ripId);
+    }
+
+    private void stop(UUID ripId) {
+        List<Upload> stopping;
         synchronized (this) {
-            peers.removeIf(peer -> {
-                if (!ripId.equals(peer.ripId())) return false;
-                stopped.add(peer);
-                return true;
-            });
-            if (!stopped.isEmpty()) count.accept(peers.size());
+            if (ripId == null) closed = true;
+            stopping = peers.stream().filter(p -> ripId == null || p.peer.ripId().equals(ripId)).toList();
         }
-        for (var peer : stopped) {
-            try {
-                peer.close();
-            } catch (RuntimeException e) {
-                System.err.println("Could not close upload for " + ripId + ": " + e.getMessage());
-            }
-        }
+        stopping.forEach(Upload::stop);
+        // No open partial-file handles may survive the move to the final path.
+        for (var upload : stopping) upload.done.join();
     }
 
     @Override
     public void close() {
-        Set<PeerChannel> active;
-        synchronized (this) {
-            closed = true;
-            active = Set.copyOf(peers);
-            peers.clear();
+        stop(null);
+    }
+
+    private record Request(long id, RipDataRequest value) {}
+
+    /** One ordered writer per channel. Native callbacks only decode and enqueue small requests. */
+    private final class Upload implements RTCDataChannelObserver, Runnable {
+        final PeerChannel peer;
+        final boolean swarm;
+        final int limit;
+        final Thread worker = Thread.ofVirtual().unstarted(this);
+        final CompletableFuture<Void> done = new CompletableFuture<>();
+        final ArrayBlockingQueue<Request> requests = new ArrayBlockingQueue<>(4);
+        final BitSet updates = new BitSet();
+        final Semaphore ready = new Semaphore(0);
+        volatile boolean stopping;
+        volatile boolean hello;
+        boolean sentMap;
+
+        Upload(PeerChannel peer, boolean swarm) {
+            this.peer = peer;
+            this.swarm = swarm;
+            var remote = peer.connection().getRemoteDescription();
+            limit = RipDataCodec.maxSendMessageBytes(remote == null ? null : remote.sdp);
         }
-        active.forEach(PeerChannel::close);
+
+        void stop() {
+            stopping = true;
+            ready.release();
+        }
+
+        void notifyHave(int sequence) {
+            if (!hello || stopping) return;
+            synchronized (updates) {
+                if (updates.isEmpty()) ready.release();
+                updates.set(sequence);
+            }
+        }
+
+        @Override public void onBufferedAmountChange(long previous) {}
+        @Override public void onStateChange() {
+            if (peer.channel().getState() == RTCDataChannelState.CLOSED) stop();
+        }
+
+        @Override public void onMessage(RTCDataChannelBuffer buffer) {
+            try {
+                ByteBuffer frame = buffer.data.duplicate();
+                long id = 0;
+                if (swarm) {
+                    byte type = frame.get();
+                    if (type == SwarmCodec.HELLO && !hello && !frame.hasRemaining()) {
+                        hello = true;
+                        ready.release();
+                        return;
+                    }
+                    if (!hello || type != SwarmCodec.REQUEST || (id = frame.getLong()) <= 0) {
+                        stop();
+                        return;
+                    }
+                }
+                var request = RipDataCodec.decodeRequest(frame);
+                if (!request.ripId().equals(peer.ripId()) || !requests.offer(new Request(id, request))) stop();
+                else ready.release();
+            } catch (RuntimeException e) {
+                stop();
+            }
+        }
+
+        @Override public void run() {
+            try {
+                while (!stopping) {
+                    ready.acquire();
+                    if (stopping) break;
+                    if (hello && !sentMap) {
+                        if (partial == null) send(SwarmCodec.command(SwarmCodec.ALL));
+                        else SwarmCodec.bitfield(partial.snapshot(), partial.size(), limit, this::send);
+                        sentMap = true;
+                    }
+                    if (sentMap && partial != null) {
+                        BitSet changed;
+                        synchronized (updates) {
+                            changed = (BitSet) updates.clone();
+                            updates.clear();
+                        }
+                        changed.stream().forEach(sequence -> send(SwarmCodec.have(sequence)));
+                    }
+                    var request = requests.poll();
+                    if (request != null) respond(request);
+                }
+            } catch (Exception e) {
+                if (!stopping) System.err.println("Upload stopped: " + e.getMessage());
+            } finally {
+                stopping = true;
+                try {
+                    peer.channel().unregisterObserver();
+                    peer.close();
+                } finally {
+                    synchronized (Seeder.this) {
+                        peers.remove(this);
+                        count.accept(peers.size());
+                    }
+                    done.complete(null);
+                }
+            }
+        }
+
+        private void respond(Request request) throws InterruptedException {
+            RipDataResponse response;
+            READS.acquire();
+            try {
+                if (stopping) return;
+                response = data.read(peer.ripId(), request.value.sequence());
+            } finally {
+                READS.release();
+            }
+            int frameLimit = swarm ? limit - SwarmCodec.ENVELOPE : limit;
+            for (var frame : RipDataCodec.encodeResponse(response, frameLimit)) {
+                int payload = frame.remaining() - TransferLimits.RESPONSE_HEADER_BYTES;
+                send(swarm ? SwarmCodec.wrap(SwarmCodec.DATA, request.id, frame) : frame);
+                if (TRACE) System.out.println("SENT " + peer.peerId() + " " + response.sequence() + " " + payload);
+            }
+        }
+
+        private void send(ByteBuffer frame) {
+            try {
+                long start = System.nanoTime();
+                while (!stopping && peer.channel().getBufferedAmount() > 2L * TransferLimits.MAX_MESSAGE_BYTES) {
+                    if (System.nanoTime() - start > TimeUnit.SECONDS.toNanos(30)) {
+                        throw new TimeoutException("Upload buffer stalled");
+                    }
+                    Thread.sleep(5);
+                }
+                if (stopping) throw new CancellationException();
+                peer.channel().send(new RTCDataChannelBuffer(frame, true));
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }
     }
 }

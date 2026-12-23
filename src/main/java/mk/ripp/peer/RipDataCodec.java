@@ -30,8 +30,8 @@ public final class RipDataCodec {
 
     public static RipDataRequest decodeRequest(ByteBuffer buffer) {
         ByteBuffer input = buffer.duplicate();
-        if (input.remaining() < REQUEST_BYTES) {
-            throw new IllegalArgumentException("RipDataRequest is too short");
+        if (input.remaining() != REQUEST_BYTES) {
+            throw new IllegalArgumentException("Invalid RipDataRequest length");
         }
         UUID ripId = getUuid(input);
         int sequence = input.getInt();
@@ -93,6 +93,12 @@ public final class RipDataCodec {
         private RipDataStatus status;
         private byte[][] pieces;
         private int received;
+        private int bytes;
+        private final int maxBytes;
+
+        public Assembler(int maxBytes) {
+            this.maxBytes = maxBytes;
+        }
 
         public RipDataResponse add(ByteBuffer frame) {
             ByteBuffer input = frame.duplicate();
@@ -105,7 +111,9 @@ public final class RipDataCodec {
             int index = input.getInt();
             int count = input.getInt();
             int length = input.getInt();
-            if (count <= 0 || index < 0 || index >= count || length < 0 || input.remaining() < length) {
+            if (count <= 0 || count > Math.min(maxBytes, 65536) || index < 0 || index >= count
+                    || length < 0 || input.remaining() != length || length > maxBytes - bytes
+                    || (frameStatus == RipDataStatus.OK ? length == 0 : length != 0 || count != 1)) {
                 throw new IllegalArgumentException("RipDataResponse frame is invalid");
             }
             if (pieces == null) {
@@ -119,6 +127,7 @@ public final class RipDataCodec {
             if (pieces[index] != null) {
                 throw new IllegalArgumentException("Duplicate RipDataResponse frame " + index);
             }
+            bytes += length;
             byte[] payload = new byte[length];
             input.get(payload);
             pieces[index] = payload;

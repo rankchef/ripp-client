@@ -4,6 +4,7 @@ import mk.ripp.file.FileSplitter;
 import mk.ripp.peer.Rtc;
 import mk.ripp.peer.downloader.PeerConnector;
 import mk.ripp.peer.seeder.PeerAcceptor;
+import mk.ripp.peer.seeder.PartialSource;
 import mk.ripp.peer.seeder.RipDataSource;
 import mk.ripp.peer.seeder.Seeder;
 import mk.ripp.store.SeedingRipStore;
@@ -42,6 +43,7 @@ final class TrackerSession implements AutoCloseable {
     private PeerAcceptor acceptor;
     private Set<UUID> announced = Set.of();
     private volatile UUID self;
+    private volatile PartialSource partial;
     private List<UUID> partialIds = List.of();
     private List<UUID> checked = List.of();
     private Instant refreshAt = Instant.MIN;
@@ -69,6 +71,11 @@ final class TrackerSession implements AutoCloseable {
         disconnect();
         var next = new TrackerSocket(address);
         var incoming = new PeerAcceptor(next, rtc, peer -> {
+            var active = partial;
+            if (active != null && active.id().equals(peer.ripId())) {
+                active.seeder().serve(peer);
+                return;
+            }
             synchronized (seeder) {
                 if (serving.containsKey(peer.ripId())) {
                     seeder.serve(peer);
@@ -93,6 +100,43 @@ final class TrackerSession implements AutoCloseable {
         refreshAt = Instant.MIN;
         announceMode = AnnounceMode.UNKNOWN;
         return connector;
+    }
+
+    boolean sharing(UUID id) {
+        var active = partial;
+        return active != null && active.id().equals(id);
+    }
+
+    synchronized void share(PartialSource source) {
+        if (closed || partial != null || serving.containsKey(source.id())) return;
+        partial = source;
+        partialIds = List.of(source.id());
+        updateSharing();
+    }
+
+    void withdraw(PartialSource source) {
+        try {
+            synchronized (this) {
+                if (partial != source) return;
+                partial = null;
+                partialIds = List.of();
+                updateSharing();
+            }
+        } finally {
+            source.seeder().close();
+        }
+    }
+
+    private void updateSharing() {
+        refreshAt = Instant.MIN;
+        retryAt = Instant.MIN;
+        try {
+            announce(new HashMap<>(serving), new HashMap<>());
+        } catch (Exception e) {
+            // The regular refresh will republish on a fresh socket.
+            disconnect();
+            System.err.println("Could not update partial peers: " + e.getMessage());
+        }
     }
 
     List<SeedStatus> statuses() {
@@ -131,6 +175,7 @@ final class TrackerSession implements AutoCloseable {
         verified.keySet().retainAll(available.keySet());
         synchronized (this) {
             if (revision != seedRevision || closed) return;
+            if (partial != null) available.remove(partial.id());
             Map<UUID, StoredRip> stillValid = new HashMap<>(serving);
             stillValid.keySet().retainAll(available.keySet());
             serving = Map.copyOf(stillValid);
@@ -265,6 +310,7 @@ final class TrackerSession implements AutoCloseable {
     public synchronized void close() {
         closed = true;
         disconnect();
+        if (partial != null) partial.seeder().close();
         seeder.close();
         client.close();
     }

@@ -31,9 +31,15 @@ public final class PeerConnector implements AutoCloseable {
     }
 
     public synchronized CompletableFuture<PeerChannel> connect(UUID seederId, UUID ripId) {
+        return connect(seederId, ripId, false);
+    }
+
+    public synchronized CompletableFuture<PeerChannel> connect(UUID seederId, UUID ripId, boolean swarm) {
         if (closed) return CompletableFuture.failedFuture(new IllegalStateException("Tracker session closed"));
         Rtc.Connection connection = rtc.create(ignored -> {});
-        RTCDataChannel channel = connection.pc().createDataChannel(ripId.toString(), new RTCDataChannelInit());
+        var options = new RTCDataChannelInit();
+        if (swarm) options.protocol = mk.ripp.peer.SwarmCodec.PROTOCOL;
+        RTCDataChannel channel = connection.pc().createDataChannel(ripId.toString(), options);
         Pending request = new Pending(connection, new CompletableFuture<>());
         if (pending.putIfAbsent(seederId, request) != null) {
             channel.dispose();

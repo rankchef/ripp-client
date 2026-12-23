@@ -5,6 +5,7 @@ import mk.ripp.file.DownloadFileName;
 import mk.ripp.file.model.FileMetadata;
 import mk.ripp.peer.downloader.Downloader;
 import mk.ripp.peer.downloader.RipDataWriter;
+import mk.ripp.peer.seeder.PartialSource;
 import mk.ripp.store.DownloadingRipStore;
 import mk.ripp.store.SeedingRipStore;
 
@@ -95,8 +96,19 @@ final class DesktopDownload {
             progress.accept(download.completed().cardinality());
             checkCancelled(cancelled);
             if (!download.done()) {
-                new Downloader(session.client(), session.connector(), downloads)
-                        .transfer(download, progress, cancelled);
+                var partial = session.client().supportsSwarm(ripId) ? new PartialSource(download) : null;
+                try {
+                    if (partial != null && !download.completed().isEmpty()) session.share(partial);
+                    new Downloader(session.client(), session.connector(), downloads)
+                            .transfer(download, progress, cancelled, sequence -> {
+                                if (partial != null) {
+                                    partial.verified(sequence);
+                                    if (!session.sharing(ripId)) session.share(partial);
+                                }
+                            });
+                } finally {
+                    if (partial != null) session.withdraw(partial);
+                }
             }
             checkCancelled(cancelled);
             try (var partial = FileChannel.open(download.file(), StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {

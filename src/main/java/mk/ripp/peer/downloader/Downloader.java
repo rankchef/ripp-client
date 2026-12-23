@@ -37,7 +37,7 @@ public final class Downloader {
     }
 
     public void transfer(DownloadingRipStore.Download download, IntConsumer progress,
-                         BooleanSupplier cancelled) throws Exception {
+                         BooleanSupplier cancelled, IntConsumer verified) throws Exception {
         UUID ripId = download.id();
         checkCancelled(cancelled);
         progress.accept(download.completed().cardinality());
@@ -60,7 +60,7 @@ public final class Downloader {
             try {
                 PeerChannel peer = connect(seederId, ripId, cancelled);
                 try {
-                    advanced = pull(peer, ripId, progress, cancelled);
+                    advanced = pull(peer, ripId, progress, cancelled, verified);
                 } finally {
                     peer.close();
                 }
@@ -83,7 +83,7 @@ public final class Downloader {
         }
     }
 
-    private boolean pull(PeerChannel peer, UUID ripId, IntConsumer progress, BooleanSupplier cancelled) throws Exception {
+    private boolean pull(PeerChannel peer, UUID ripId, IntConsumer progress, BooleanSupplier cancelled, IntConsumer verified) throws Exception {
         var download = fresh(ripId);
         int completed = download.completed().cardinality();
         boolean advanced = false;
@@ -102,6 +102,7 @@ public final class Downloader {
                 return advanced;
             }
             scheduler.finish(ticket, true);
+            verified.accept(sequence);
             advanced = true;
             progress.accept(++completed);
         }
@@ -137,7 +138,7 @@ public final class Downloader {
 
     private RipDataResponse request(PeerChannel peer, RipDataRequest request, BooleanSupplier cancelled) throws Exception {
         CompletableFuture<RipDataResponse> reply = new CompletableFuture<>();
-        RipDataCodec.Assembler frames = new RipDataCodec.Assembler();
+        RipDataCodec.Assembler frames = new RipDataCodec.Assembler(fresh(request.ripId()).metadata().getChunkSize());
         RTCDataChannel channel = peer.channel();
         channel.registerObserver(new RTCDataChannelObserver() {
             @Override
